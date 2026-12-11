@@ -1,0 +1,47 @@
+# Managed by Ansible. Do not edit manually.
+
+user www-data;
+worker_processes {{ nginx_worker_processes }};
+{% if nginx_worker_rlimit_nofile | default(0) | int > 0 %}
+worker_rlimit_nofile {{ nginx_worker_rlimit_nofile | int }};
+{% endif %}
+pid /run/nginx.pid;
+error_log /var/log/nginx/error.log;
+include /etc/nginx/modules-enabled/*.conf;
+
+events {
+{% if nginx_event_use | default('') | length > 0 %}
+    use {{ nginx_event_use }};
+{% endif %}
+    worker_connections {{ nginx_worker_connections | int }};
+    multi_accept {{ (nginx_multi_accept | default(true) | bool) | ternary('on', 'off') }};
+    accept_mutex {{ (nginx_accept_mutex | default(false) | bool) | ternary('on', 'off') }};
+}
+
+http {
+    sendfile {{ (nginx_sendfile | default(true) | bool) | ternary('on', 'off') }};
+    tcp_nopush {{ (nginx_tcp_nopush | default(true) | bool) | ternary('on', 'off') }};
+    tcp_nodelay {{ (nginx_tcp_nodelay | default(true) | bool) | ternary('on', 'off') }};
+    keepalive_timeout {{ nginx_keepalive_timeout }};
+    keepalive_requests {{ nginx_keepalive_requests | int }};
+    reset_timedout_connection {{ (nginx_reset_timedout_connection | default(true) | bool) | ternary('on', 'off') }};
+    client_header_timeout {{ nginx_client_header_timeout }};
+    client_body_timeout {{ nginx_client_body_timeout }};
+    send_timeout {{ nginx_send_timeout }};
+    types_hash_max_size {{ nginx_types_hash_max_size | int }};
+    server_tokens {{ (nginx_server_tokens | default(false) | bool) | ternary('on', 'off') }};
+
+    include /etc/nginx/mime.types;
+    default_type application/octet-stream;
+
+    access_log /var/log/nginx/access.log;
+
+    gzip {{ (nginx_gzip | default(true) | bool) | ternary('on', 'off') }};
+
+{% for line in nginx_extra_http_config | default([]) %}
+    {{ line }}
+{% endfor %}
+
+    include {{ nginx_conf_d_include | default('/etc/nginx/conf.d/*.conf') }};
+    include {{ nginx_sites_include | default('/etc/nginx/sites-enabled/*') }};
+}

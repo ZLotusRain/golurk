@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# Managed by Ansible. Do not edit manually.
+set -Eeuo pipefail
+{% set uvicorn_workers = app.workers | default(fastapi_workers | default(1)) | int %}
+{% set fastapi_exec_command -%}
+{% if app.command is defined -%}
+{{ app.command }}
+{%- else -%}
+{{ app.python | default(fastapi_python | default('/usr/bin/python3')) | quote }} -m uvicorn {{ app.module | quote }} --host {{ app.host | default(fastapi_host | default('0.0.0.0')) | quote }} --port {{ (app.port | default(fastapi_port | default(8000)) | string) | quote }}{% if uvicorn_workers > 0 %} --workers {{ uvicorn_workers }}{% endif %}{% if app.reload | default(false) | bool %} --reload{% endif %}{% for arg in app.extra_args | default([]) %} {{ arg | quote }}{% endfor %}
+{%- endif %}
+{%- endset %}
+{% set fastapi_start_script -%}
+set -Eeuo pipefail
+cd {{ app.chdir | quote }}
+{% if app.load_profile | default(fastapi_load_profile | default(true)) | bool %}
+if [[ -f "${HOME}/{{ env_profile_file | default('.golurk_env') }}" ]]; then
+  . "${HOME}/{{ env_profile_file | default('.golurk_env') }}"
+fi
+{% endif %}
+{% for env_file in app.environment_files | default([]) %}
+if [[ -f {{ env_file | quote }} ]]; then
+  . {{ env_file | quote }}
+fi
+{% endfor %}
+{% for key, value in (app.env | default({}) | dictsort) %}
+export {{ key }}={{ value | quote }}
+{% endfor %}
+exec {{ fastapi_exec_command | trim }}
+{%- endset %}
+
+APP_NAME={{ app.name | quote }}
+PID_FILE={{ app.pid_file | default(fastapi_pid_dir ~ '/' ~ app.name ~ '.pid') | quote }}
+LOG_FILE={{ app.log_file | default(fastapi_log_dir ~ '/' ~ app.name ~ '.log') | quote }}
+START_TIMEOUT={{ app.start_timeout | default(fastapi_start_timeout | default(8)) | int }}
+STOP_TIMEOUT={{ app.stop_timeout | default(fastapi_stop_timeout | default(20)) | int }}
+STOP_SIGNAL={{ app.stop_signal | default(fastapi_stop_signal | default('TERM')) | quote }}
+START_SCRIPT={{ fastapi_start_script | quote }}
+
+pid_value() {
+  if [[ -f "$PID_FILE" ]]; then
+    tr -d '[:space:]' < "$PID_FILE"
+  fi
+}
+
+is_running() {
+  local pid
+  pid="$(pid_value || true)"
+  [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null
+}
+
+status_app() {
+  local pid
+  pid="$(pid_value || true)"
+  if is_running; then
+    echo "$APP_NAME running pid=$pid pid_file=$PID_FILE log_file=$LOG_FILE"
+    return 0
+  fi
+  if [[ -n "$pid" ]]; then
+    echo "$APP_NAME stale pid=$pid pid_file=$PID_FILE log_file=$LOG_FILE"
+    return 0
+  fi
+  echo "$APP_NAME stopped pid_file=$PID_FILE log_file=$LOG_FILE"
+  return 0
+}
+
+start_app() {
+  if is_running; then
+    status_app
+    return 0
+  fi
+
+  mkdir -p "$(dirname "$PID_FILE")" "$(dirname "$LOG_FILE")"
+  rm -f "$PID_FILE"
+  touch "$LOG_FILE"
+
+  nohup /bin/bash -lc "$START_SCRIPT" >> "$LOG_FILE" 2>&1 &
+  echo "$!" > "$PID_FILE"
+
+  local i
+  for ((i=0; i<START_TIMEOUT; i++)); do
+    if is_running; then
+      status_app
+      return 0
+    fi
+    sleep 1
+  done
+
+  echo "$APP_NAME failed to start; recent logs:" >&2
+  tail -n 80 "$LOG_FILE" >&2 || true
+  return 1
+}
+
+stop_app() {
+  local pid i
+  pid="$(pid_value || true)"
+  if ! is_running; then
+    rm -f "$PID_FILE"
+    echo "$APP_NAME stopped"
+    return 0
+  fi
+
+  kill -s "$STOP_SIGNAL" "$pid" 2>/dev/null || true
+  for ((i=0; i<STOP_TIMEOUT; i++)); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      rm -f "$PID_FILE"
+      echo "$APP_NAME stopped"
+      return 0
+    fi
+    sleep 1
+  done
+
+  echo "$APP_NAME did not stop within ${STOP_TIMEOUT}s; sending KILL to pid=$pid" >&2
+  kill -KILL "$pid" 2>/dev/null || true
+  rm -f "$PID_FILE"
+}
+
+restart_app() {
+  stop_app
+  start_app
+}
+
+logs_app() {
+  local lines="${1:-100}"
+  if [[ ! -f "$LOG_FILE" ]]; then
+    echo "$APP_NAME log file not found: $LOG_FILE" >&2
+    return 1
+  fi
+  tail -n "$lines" "$LOG_FILE"
+}
+
+case "${1:-status}" in
+  start) start_app ;;
+  stop) stop_app ;;
+  restart) restart_app ;;
+  status) status_app ;;
+  logs) logs_app "${2:-100}" ;;
+  *)
+    echo "Usage: $0 {start|stop|restart|status|logs [lines]}" >&2
+    exit 2
+    ;;
+esac

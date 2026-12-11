@@ -1,0 +1,102 @@
+---
+- name: Apply systemd services
+  hosts: "{{ target_group | default('target_servers') }}"
+  gather_facts: false
+  environment:
+    GOLURK_STATE_ROOT: "{{ golurk_state_root | default('/var/lib/golurk/flow') }}"
+  serial: "{{ play_serial | default(1) }}"
+  become: "{{ service_become | default(false) | bool }}"
+
+  handlers:
+    - name: Reload systemd
+      ansible.builtin.systemd:
+        daemon_reload: true
+
+  tasks:
+    - name: Build service name filter
+      ansible.builtin.set_fact:
+        service_name_filter: "{{ (service_names | default('') | string).split(',') | map('trim') | reject('equalto', '') | list }}"
+
+    - name: Validate service definitions are provided
+      ansible.builtin.assert:
+        that:
+          - services is defined
+          - services | length > 0
+        fail_msg: "No services configured. Pass local config with: -e @../configs/services.yml"
+
+    - name: Validate service definitions
+      ansible.builtin.assert:
+        that:
+          - item.name is defined
+          - item.name is match('^[A-Za-z0-9_.@-]+$')
+          - item.chdir is defined
+          - item.command is defined
+        fail_msg: "Invalid service definition: {{ item }}"
+      loop: "{{ services }}"
+      loop_control:
+        label: "{{ item.name | default('unknown') }}"
+
+    - name: Protect reserved Flow service identities
+      ansible.builtin.include_tasks: ../../tasks/legacy_service_guard.yml
+      vars:
+        legacy_service_names: "{{ services | map(attribute='name') | list }}"
+      tags: [always]
+
+    - name: Inspect effective selected service identities before mutation
+      ansible.builtin.include_tasks: ../../tasks/legacy_service_runtime_guard.yml
+      loop: "{{ services }}"
+      loop_control:
+        loop_var: legacy_selected_service
+        label: "{{ legacy_selected_service.name }}"
+      vars:
+        legacy_effective_service_name: "{{ legacy_selected_service.name }}"
+        legacy_allow_missing_unit: true
+      when:
+        - service_name_filter | length == 0 or legacy_selected_service.name in service_name_filter
+        - service_project | default('') | length == 0 or legacy_selected_service.project | default('') == service_project
+
+    - name: Render systemd unit files
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../../templates/systemd.service.j2"
+        dest: "/etc/systemd/system/{{ service.name }}.service"
+        owner: root
+        group: root
+        mode: "0644"
+      loop: "{{ services }}"
+      loop_control:
+        label: "{{ service.name }}"
+        loop_var: service
+      when:
+        - service_name_filter | length == 0 or service.name in service_name_filter
+        - service_project | default('') | length == 0 or service.project | default('') == service_project
+      register: rendered_service_units
+      notify: Reload systemd
+
+    - name: Flush systemd reload before managing services
+      ansible.builtin.meta: flush_handlers
+
+    - name: Enable and set service state
+      ansible.builtin.systemd:
+        name: "{{ item.name }}.service"
+        enabled: "{{ item.enabled | default(true) | bool }}"
+        state: "{{ item.state | default('started') }}"
+      loop: "{{ services }}"
+      loop_control:
+        label: "{{ item.name }}"
+      when:
+        - not ansible_check_mode
+        - service_name_filter | length == 0 or item.name in service_name_filter
+        - service_project | default('') | length == 0 or item.project | default('') == service_project
+
+    - name: Restart services whose unit changed when requested
+      ansible.builtin.systemd:
+        name: "{{ item.service.name }}.service"
+        state: restarted
+      loop: "{{ rendered_service_units.results | default([]) }}"
+      loop_control:
+        label: "{{ item.service.name | default('unknown') }}"
+      when:
+        - not ansible_check_mode
+        - item is changed
+        - item.service.restart_on_change | default(false) | bool
+        - item.service.state | default('started') != 'stopped'

@@ -1,0 +1,48 @@
+# Managed by Ansible. Do not edit manually.
+[Unit]
+Description={{ service.description | default(service.name) }}
+After={{ service.after | default('network-online.target') }}
+Wants={{ service.wants | default('network-online.target') }}
+{% if service.start_limit_interval_sec is defined %}
+StartLimitIntervalSec={{ service.start_limit_interval_sec }}
+StartLimitBurst={{ service.start_limit_burst }}
+{% endif %}
+
+[Service]
+Type={{ service.type | default('simple') }}
+{% if service.user is defined %}
+User={{ service.user }}
+{% endif %}
+{% if service.group is defined %}
+Group={{ service.group }}
+{% endif %}
+WorkingDirectory={{ service.chdir }}
+{% for key, value in (service.env | default({}) | dictsort) %}
+Environment="{{ key }}={{ (value | string) | replace('\\', '\\\\') | replace('"', '\\"') }}"
+{% endfor %}
+{% for env_file in service.environment_files | default([]) %}
+EnvironmentFile={{ env_file }}
+{% endfor %}
+{% if service.direct_exec | default(false) | bool %}
+ExecStart={{ service.command }}
+{% elif service.load_profile | default(true) | bool %}
+ExecStart=/bin/bash -lc {{ ('[ -f "${HOME}/' ~ (env_profile_file | default('.golurk_env')) ~ '" ] && . "${HOME}/' ~ (env_profile_file | default('.golurk_env')) ~ '"; exec ' ~ service.command) | quote }}
+{% else %}
+ExecStart=/bin/bash -lc {{ ('exec ' ~ service.command) | quote }}
+{% endif %}
+Restart={{ service.restart | default('always') }}
+RestartSec={{ service.restart_sec | default(5) }}
+KillMode={{ service.kill_mode | default('control-group') }}
+KillSignal={{ service.kill_signal | default('SIGQUIT') }}
+SendSIGKILL={{ service.send_sigkill | default('yes') }}
+TimeoutStopSec={{ service.timeout_stop_sec | default(30) }}
+StandardOutput={{ service.standard_output | default('journal') }}
+StandardError={{ service.standard_error | default('journal') }}
+{% if service.extra_service_options is defined %}
+{% for line in service.extra_service_options %}
+{{ line }}
+{% endfor %}
+{% endif %}
+
+[Install]
+WantedBy={{ service.wanted_by | default('multi-user.target') }}

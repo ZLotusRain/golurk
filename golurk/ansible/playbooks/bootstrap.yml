@@ -1,0 +1,198 @@
+---
+- name: Bootstrap target servers
+  hosts: "{{ target_group | default('target_servers') }}"
+  gather_facts: false
+  environment:
+    GOLURK_STATE_ROOT: "{{ golurk_state_root | default('/var/lib/golurk/flow') }}"
+  serial: "{{ play_serial | default(1) }}"
+
+  tasks:
+    - name: Validate bootstrap async settings
+      ansible.builtin.assert:
+        that:
+          - bootstrap_async_timeout | default(0) | int >= 0
+          - (bootstrap_async_timeout | default(0) | int == 0) or (bootstrap_async_poll | default(15) | int > 0)
+        fail_msg: >-
+          bootstrap_async_timeout must be >= 0 and bootstrap_async_poll must be > 0.
+          Use bootstrap_async_timeout=0 to disable async mode.
+
+    - name: Check bootstrap marker
+      ansible.builtin.stat:
+        path: "{{ bootstrap_marker_path }}"
+      register: bootstrap_marker
+
+    - name: Check bootstrap runtime state
+      ansible.builtin.shell: |
+        set -o pipefail
+        test -x {{ venv_dir | quote }}/bin/python \
+          && test -f "$HOME/{{ env_profile_file | default('.golurk_env') }}" \
+          && test -d {{ coderoot_dir | quote }} \
+          && test -d {{ base_dir | quote }}/data/logs \
+          && { \
+            test -x "$HOME/.local/bin/uv" \
+            || test -x "$HOME/.cargo/bin/uv" \
+            || test -x /usr/local/bin/uv \
+            || command -v uv >/dev/null 2>&1; \
+          }
+      args:
+        executable: /bin/bash
+      register: bootstrap_runtime_state
+      check_mode: false
+      changed_when: false
+      failed_when: false
+
+    - name: Decide whether bootstrap must run
+      ansible.builtin.set_fact:
+        bootstrap_should_run: >-
+          {{
+            (bootstrap_force | bool)
+            or bootstrap_runtime_state.rc != 0
+          }}
+        bootstrap_repair_stale_marker: >-
+          {{
+            (not (bootstrap_force | bool))
+            and bootstrap_marker.stat.exists
+            and bootstrap_runtime_state.rc != 0
+          }}
+
+    - name: Skip bootstrap when runtime is ready
+      ansible.builtin.debug:
+        msg: >-
+          Bootstrap already completed on {{ inventory_hostname }};
+          marker_exists={{ bootstrap_marker.stat.exists }};
+          runtime_ready={{ bootstrap_runtime_state.rc == 0 }};
+          marker={{ bootstrap_marker_path }}.
+          Use -e bootstrap_force=true to rerun.
+      when: not (bootstrap_should_run | bool)
+
+    - name: Report incomplete runtime behind bootstrap marker
+      ansible.builtin.debug:
+        msg: >-
+          Bootstrap marker exists on {{ inventory_hostname }}, but required runtime
+          components are missing (including uv). Bootstrap will repair the runtime.
+      when: bootstrap_repair_stale_marker | bool
+
+    - name: Admit bootstrap against the shared host resource state
+      ansible.builtin.include_tasks: ../tasks/legacy_mutation_guard.yml
+      vars:
+        legacy_mutation_request:
+          operation: "{{ 'mutation_check' if ansible_check_mode else 'mutation_begin' }}"
+          kind: bootstrap
+          node: "{{ inventory_hostname }}"
+          targets: "{{ [venv_dir, coderoot_dir, base_dir] }}"
+          flow_stage: null
+      when: bootstrap_should_run | bool
+      tags: [always]
+
+    - name: Retain bootstrap reservation identity
+      ansible.builtin.set_fact:
+        legacy_bootstrap_lease: "{{ legacy_mutation_response.stdout | from_json }}"
+      when: bootstrap_should_run | bool
+      no_log: true
+      tags: [always]
+
+    - name: Initialize only while the bootstrap reservation is retained
+      when: bootstrap_should_run | bool and not ansible_check_mode
+      block:
+        - name: Create private bootstrap control material directory
+          ansible.builtin.tempfile:
+            state: directory
+            prefix: golurk-bootstrap-control-
+          register: bootstrap_guard_control
+
+        - name: Create bootstrap helper package directories
+          ansible.builtin.file:
+            path: "{{ bootstrap_guard_control.path }}/{{ item }}"
+            state: directory
+            mode: '0700'
+          loop:
+            - ansible/scripts
+            - ansible/scripts/golurk_flow
+
+        - name: Stage the existing protected bootstrap helper sources
+          ansible.builtin.copy:
+            src: "{{ playbook_dir }}/../scripts/{{ item }}"
+            dest: "{{ bootstrap_guard_control.path }}/ansible/scripts/{{ item }}"
+            mode: '0600'
+          loop:
+            - bootstrap_guard.py
+            - golurk_flow/resources.py
+            - golurk_flow/legacy_guard.py
+
+        - name: Upload bootstrap script
+          ansible.builtin.copy:
+            src: "{{ bootstrap_script_local }}"
+            dest: "{{ bootstrap_remote_path }}"
+            mode: "0700"
+          when: bootstrap_should_run | bool
+
+        - name: Run bootstrap with failure diagnostics
+          when: bootstrap_should_run | bool
+          block:
+            - name: Run bootstrap script
+              ansible.builtin.shell: |
+                set -Eeuo pipefail
+                bash {{ bootstrap_remote_path | quote }} \
+                  --bootstrap-marker {{ bootstrap_marker_path | quote }} \
+                  {% if bootstrap_force | bool or bootstrap_repair_stale_marker | bool %}--force-bootstrap{% endif %} \
+                  {{ bootstrap_args }} 2>&1 | tee {{ bootstrap_remote_log_path | quote }}
+              args:
+                executable: /bin/bash
+              environment:
+                BOOTSTRAP_PROXY_URL: "{{ bootstrap_proxy_url }}"
+                BOOTSTRAP_SUDO_PASSWORD: "{{ ansible_become_password | default(ansible_password | default('')) }}"
+                ALLOW_SUDO_PROMPT: "0"
+                GOLURK_BOOTSTRAP_SOURCE_ROOT: "{{ bootstrap_guard_control.path }}"
+                GOLURK_BOOTSTRAP_LEASE: "{{ legacy_bootstrap_lease | to_json }}"
+                GOLURK_BOOTSTRAP_NODE: "{{ inventory_hostname }}"
+              no_log: "{{ bootstrap_hide_sensitive_logs | bool }}"
+              async: "{{ bootstrap_async_timeout | default(0) | int }}"
+              poll: "{{ bootstrap_async_poll | default(15) | int }}"
+
+          rescue:
+            - name: Read bootstrap failure log
+              ansible.builtin.command:
+                argv:
+                  - tail
+                  - -n
+                  - "{{ bootstrap_failure_log_lines | int | string }}"
+                  - "{{ bootstrap_remote_log_path }}"
+              register: bootstrap_failure_log
+              changed_when: false
+              failed_when: false
+
+            - name: Report bootstrap failure
+              ansible.builtin.fail:
+                msg: >-
+                  Bootstrap failed on {{ inventory_hostname }}.
+                  Last log lines: {{ bootstrap_failure_log.stdout_lines | default(['log unavailable']) }}
+
+        - name: Remove remote bootstrap script
+          ansible.builtin.file:
+            path: "{{ bootstrap_remote_path }}"
+            state: absent
+          when: bootstrap_should_run | bool
+        - name: Remove private bootstrap control materials after successful initialization
+          ansible.builtin.file:
+            path: "{{ bootstrap_guard_control.path }}"
+            state: absent
+
+        - name: Release the successfully completed bootstrap reservation
+          ansible.builtin.include_tasks: ../tasks/legacy_mutation_guard.yml
+          vars:
+            legacy_mutation_request:
+              operation: mutation_finish
+              lease: "{{ legacy_bootstrap_lease }}"
+              status: success
+      rescue:
+        - name: Retain incomplete bootstrap as unknown
+          ansible.builtin.include_tasks: ../tasks/legacy_mutation_guard.yml
+          vars:
+            legacy_mutation_request:
+              operation: mutation_finish
+              lease: "{{ legacy_bootstrap_lease }}"
+              status: unknown
+
+        - name: Refuse automatic bootstrap retry after incomplete initialization
+          ansible.builtin.fail:
+            msg: 'Bootstrap was incomplete; reconcile the retained host reservation before retrying.'

@@ -1,0 +1,51 @@
+---
+- name: Resolve Nginx deployment environment
+  ansible.builtin.set_fact:
+    nginx_effective_environment: >-
+      {{ deployment_environment | default(deploy_env | default('')) | string }}
+
+- name: Validate Nginx environment configuration
+  ansible.builtin.assert:
+    that:
+      - nginx_effective_environment | length > 0
+      - nginx_effective_environment in golurk_environments
+    fail_msg: >-
+      No Nginx environment config is registered for
+      {{ nginx_effective_environment | default('unknown') }}.
+
+- name: Load Nginx environment overrides
+  ansible.builtin.include_vars:
+    file: "{{ nginx_config_root }}/environments/{{ nginx_effective_environment }}.yml"
+
+- name: Load Nginx site definitions
+  ansible.builtin.include_vars:
+    dir: "{{ nginx_config_root }}/{{ nginx_site_vars_dir }}"
+    extensions:
+      - yml
+      - yaml
+
+- name: Validate Nginx environment overrides
+  ansible.builtin.assert:
+    that:
+      - nginx_enabled_sites | type_debug == 'list'
+      - nginx_site_overrides | type_debug == 'dict'
+      - nginx_enabled_sites | difference(nginx_sites | map(attribute='name') | list) | length == 0
+      - nginx_site_overrides.keys() | difference(nginx_sites | map(attribute='name') | list) | length == 0
+    fail_msg: >-
+      Nginx environment settings must reference sites registered in nginx.yml.
+
+- name: Initialize effective Nginx sites
+  ansible.builtin.set_fact:
+    nginx_effective_sites: []
+
+- name: Apply environment overrides to Nginx sites
+  ansible.builtin.set_fact:
+    nginx_effective_sites: >-
+      {{
+        nginx_effective_sites
+        + [site | combine(nginx_site_overrides.get(site.name, {}), recursive=True)]
+      }}
+  loop: "{{ nginx_sites }}"
+  loop_control:
+    label: "{{ site.name }}"
+    loop_var: site

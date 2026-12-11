@@ -1,0 +1,29 @@
+---
+# Preview uses the same inventory compiler and complete target roles as execution.
+- import_playbook: deployment_flow.yml
+
+- name: Execute the server-bound operation once through the existing controller transport
+  hosts: deployment_flow_targets
+  gather_facts: false
+  environment:
+    GOLURK_STATE_ROOT: "{{ golurk_state_root | default('/var/lib/golurk/flow') }}"
+  tags: [apply]
+  tasks:
+    - name: Run the protected platform adapter after confirmation
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ playbook_dir }}/../scripts/deployment_flow_action.py"
+          - execute
+          - --deployment-file
+          - "{{ deployment_file }}"
+          - --environment
+          - "{{ deploy_env }}"
+      delegate_to: localhost
+      run_once: true
+      become: false
+      vars:
+        ansible_become: false
+        ansible_connection: local
+      when: not ansible_check_mode
+      changed_when: true

@@ -1,0 +1,53 @@
+---
+- name: Preflight project before any preparation or mutation
+  ansible.builtin.include_tasks: deployment_flow_validate_project.yml
+
+- name: Admit archive and dependency mutations under the shared host reservation
+  ansible.builtin.include_tasks: legacy_mutation_guard.yml
+  vars:
+    legacy_mutation_request:
+      operation: "{{ 'mutation_check' if ansible_check_mode else 'mutation_begin' }}"
+      kind: archive
+      node: "{{ inventory_hostname }}"
+      targets: >-
+        {{ ([project.remote_path, project.install_chdir | default(project.remote_path),
+             project.install_marker_path | default(project.remote_path ~ '/' ~ (deploy_install_marker_name | default('.ansible_install_done')))] +
+            ([] if deployment_archive_stage_proof | default(none) is not none else
+             [project.venv_dir | default(venv_dir | default(''))])) | reject('equalto', '') | unique | list }}
+      project: "{{ project }}"
+      flow_stage: "{{ deployment_archive_stage_proof | default(none) }}"
+  tags: [always]
+
+- name: Retain the archive reservation identity
+  ansible.builtin.set_fact:
+    legacy_archive_lease: "{{ legacy_mutation_response.stdout | from_json }}"
+  no_log: true
+  tags: [always]
+
+- name: Deploy the project while retaining reservation across all writes
+  block:
+    - name: Run the existing archive and dependency implementation
+      ansible.builtin.include_tasks: deploy_project_archive_body.yml
+
+    - name: Release only a successfully completed legacy archive reservation
+      ansible.builtin.include_tasks: legacy_mutation_guard.yml
+      vars:
+        legacy_mutation_request:
+          operation: mutation_finish
+          lease: "{{ legacy_archive_lease }}"
+          status: success
+      tags: [always]
+  rescue:
+    - name: Preserve failed or interrupted legacy archive admission as unknown
+      ansible.builtin.include_tasks: legacy_mutation_guard.yml
+      vars:
+        legacy_mutation_request:
+          operation: mutation_finish
+          lease: "{{ legacy_archive_lease }}"
+          status: unknown
+      tags: [always]
+
+    - name: Require explicit receipt reconciliation after incomplete archive work
+      ansible.builtin.fail:
+        msg: 'Archive deployment failed; its host reservation is retained for evidence-based reconciliation. No automatic retry or lock expiry.'
+      tags: [always]

@@ -1,0 +1,42 @@
+---
+- name: Run legacy mutation admission with safe failure diagnostics
+  block:
+    - name: Acquire or close the durable legacy mutation reservation
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -B
+          - -c
+          - |
+            {% if deployment_runtime_root is defined %}
+            import sys
+            sys.path.insert(0, {{ deployment_runtime_root | to_json }})
+            from golurk_flow.legacy_guard import main
+            raise SystemExit(main())
+            {% else %}
+            import types
+            _resource_api = types.ModuleType('golurk_resources')
+            exec({{ lookup('file', golurk_root ~ '/scripts/golurk_flow/resources.py') | to_json }}, _resource_api.__dict__)
+            exec({{ lookup('file', golurk_root ~ '/scripts/golurk_flow/legacy_guard.py') | to_json }})
+            {% endif %}
+        stdin: "{{ legacy_mutation_request | to_json }}"
+      register: legacy_mutation_response
+      environment:
+        GOLURK_STATE_ROOT: "{{ golurk_state_root | default('/var/lib/golurk/flow') }}"
+      become: true
+      vars:
+        ansible_become: true
+      changed_when: false
+      check_mode: false
+      no_log: true
+      timeout: 30
+      tags: [always]
+  rescue:
+    - name: Report only the safe legacy admission failure classification
+      ansible.builtin.fail:
+        msg: >-
+          Legacy mutation admission failed
+          rc={{ legacy_mutation_response.rc | default('unavailable') }}
+          reason={{ (legacy_mutation_response.stderr | default('') | regex_findall('"reason": *"([a-z0-9_]+)"') | default(['unavailable'], true)) | first }}
+          action_timeout={{ 'expected time frame' in (legacy_mutation_response.msg | default('')) }}.
+  tags: [always]

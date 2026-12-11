@@ -1,0 +1,95 @@
+---
+- name: Control PM2 Node services
+  hosts: "{{ target_group | default('target_servers') }}"
+  gather_facts: false
+  environment:
+    GOLURK_STATE_ROOT: "{{ golurk_state_root | default('/var/lib/golurk/flow') }}"
+  serial: "{{ play_serial | default(1) }}"
+
+  tasks:
+    - name: Build PM2 app name filter
+      ansible.builtin.set_fact:
+        pm2_app_filter: "{{ (pm2_app_names | default('') | string).split(',') | map('trim') | reject('equalto', '') | list }}"
+
+    - name: Validate PM2 action
+      ansible.builtin.assert:
+        that:
+          - pm2_action in ['start', 'reload', 'restart', 'clean_restart', 'stop', 'delete', 'status', 'save']
+        fail_msg: "pm2_action must be one of start/reload/restart/clean_restart/stop/delete/status/save"
+
+    - name: Start selected PM2 apps from ecosystem
+      ansible.builtin.shell: |
+        set -Eeuo pipefail
+        {{ pm2_env_exports }}
+        cd {{ pm2_cwd | quote }}
+        {% if pm2_app_filter | length > 0 %}
+        {% for app in pm2_app_filter %}
+        pm2 start {{ pm2_ecosystem | quote }} --only {{ app | quote }} --update-env
+        {% endfor %}
+        {% else %}
+        pm2 startOrReload {{ pm2_ecosystem | quote }} --update-env
+        {% endif %}
+      args:
+        executable: /bin/bash
+      when: pm2_action == 'start'
+
+    - name: Manage selected PM2 apps
+      ansible.builtin.shell: |
+        set -Eeuo pipefail
+        {{ pm2_env_exports }}
+        {% if pm2_app_filter | length > 0 %}
+        {% for app in pm2_app_filter %}
+        pm2 {{ pm2_action }} {{ app | quote }}{% if pm2_action in ['reload', 'restart'] %} --update-env{% endif %}
+        {% endfor %}
+        {% else %}
+        pm2 {{ pm2_action }} all{% if pm2_action in ['reload', 'restart'] %} --update-env{% endif %}
+        {% endif %}
+      args:
+        executable: /bin/bash
+      when: pm2_action in ['reload', 'restart', 'stop', 'delete']
+
+    - name: Clean restart selected PM2 apps from ecosystem
+      ansible.builtin.shell: |
+        set -Eeuo pipefail
+        {{ pm2_env_exports }}
+        cd {{ pm2_cwd | quote }}
+        {% if pm2_app_filter | length > 0 %}
+        {% for app in pm2_app_filter %}
+        pm2 delete {{ app | quote }} || true
+        pm2 start {{ pm2_ecosystem | quote }} --only {{ app | quote }} --update-env
+        {% endfor %}
+        {% else %}
+        pm2 delete all || true
+        pm2 startOrReload {{ pm2_ecosystem | quote }} --update-env
+        {% endif %}
+        pm2 save
+      args:
+        executable: /bin/bash
+      when: pm2_action == 'clean_restart'
+
+    - name: Save PM2 process list
+      ansible.builtin.shell: |
+        set -Eeuo pipefail
+        {{ pm2_env_exports }}
+        pm2 save
+      args:
+        executable: /bin/bash
+      when: pm2_action == 'save'
+
+    - name: Show PM2 status
+      ansible.builtin.shell: |
+        set -Eeuo pipefail
+        {{ pm2_env_exports }}
+        pm2 status
+      args:
+        executable: /bin/bash
+      changed_when: false
+      register: pm2_status_result
+      when: pm2_action == 'status'
+
+    - name: Print PM2 status
+      ansible.builtin.debug:
+        msg: "{{ pm2_status_result.stdout_lines }}"
+      when:
+        - pm2_action == 'status'
+        - pm2_status_result is defined

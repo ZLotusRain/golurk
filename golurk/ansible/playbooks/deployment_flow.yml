@@ -1,0 +1,53 @@
+---
+- name: Resolve unified deployment on the controller
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  environment:
+    GOLURK_STATE_ROOT: "{{ golurk_state_root | default('/var/lib/golurk/flow') }}"
+  tags: [always]
+  tasks:
+    - name: Require an explicit deployment declaration
+      ansible.builtin.assert:
+        that: deployment_file | default('') | length > 0
+        fail_msg: 'An explicit deployment_file is required.'
+
+    - name: Load unified deployment declaration
+      ansible.builtin.set_fact:
+        deployment_flow_declaration: "{{ lookup('ansible.builtin.file', deployment_file) | from_yaml }}"
+      no_log: true
+
+    - name: Compile unified deployment with effective inventory
+      ansible.builtin.set_fact:
+        deployment_flow_plan: "{{ deployment_flow_declaration | deployment_flow_compile(groups, hostvars, deployment_file | dirname, deploy_env | default(none)) }}"
+      no_log: true
+
+    - name: Check frozen unified revision
+      ansible.builtin.assert:
+        that: expected_deployment_revision is not defined or expected_deployment_revision == deployment_flow_plan.revision
+        fail_msg: 'Deployment content, artifact, inventory or implementation changed; review a new plan.'
+
+    - name: Build unified dynamic target group
+      ansible.builtin.add_host:
+        name: "{{ item }}"
+        groups: deployment_flow_targets
+      loop: "{{ deployment_flow_plan.targets | list }}"
+      changed_when: false
+
+- name: Confirm complete unified target expansion
+  hosts: deployment_flow_targets
+  gather_facts: false
+  environment:
+    GOLURK_STATE_ROOT: "{{ golurk_state_root | default('/var/lib/golurk/flow') }}"
+  tags: [plan]
+  tasks:
+    - name: Reject partial unified deployment target limits
+      ansible.builtin.assert:
+        that: ansible_play_hosts_all | sort == hostvars['localhost'].deployment_flow_plan.targets | list | sort
+        fail_msg: 'Partial --limit differs from the reviewed target set.'
+      run_once: true
+
+    - name: Show unified deployment plan
+      ansible.builtin.debug:
+        msg: "{{ hostvars['localhost'].deployment_flow_plan }}"
+      run_once: true

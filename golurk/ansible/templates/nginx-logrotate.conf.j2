@@ -1,0 +1,90 @@
+# Managed by Ansible. Do not edit manually.
+#
+# This file intentionally replaces the nginx package's default logrotate file
+# to avoid duplicate entries for /var/log/nginx/*.log.
+
+{% set access = namespace(paths=[]) %}
+{% set error = namespace(paths=[]) %}
+{% for raw_log in ['/var/log/nginx/access.log', nginx_default_access_log | default('/var/log/nginx/access.log')] %}
+{% set tokens = (raw_log | string | trim).split() %}
+{% if tokens | length > 0 %}
+{% set log_path = tokens[0] %}
+{% if log_path != 'off' and log_path[0:1] == '/' and log_path not in access.paths %}
+{% set _ = access.paths.append(log_path) %}
+{% endif %}
+{% endif %}
+{% endfor %}
+{% for raw_log in ['/var/log/nginx/error.log', nginx_default_error_log | default('/var/log/nginx/error.log')] %}
+{% set tokens = (raw_log | string | trim).split() %}
+{% if tokens | length > 0 %}
+{% set log_path = tokens[0] %}
+{% if log_path != 'off' and log_path[0:1] == '/' and log_path not in error.paths and log_path not in access.paths %}
+{% set _ = error.paths.append(log_path) %}
+{% endif %}
+{% endif %}
+{% endfor %}
+{% for site in nginx_logrotate_sites | default(nginx_sites | default([])) %}
+{% set raw_access_log = site.access_log | default(nginx_default_access_log | default('/var/log/nginx/access.log')) %}
+{% set access_tokens = (raw_access_log | string | trim).split() %}
+{% if access_tokens | length > 0 %}
+{% set access_log_path = access_tokens[0] %}
+{% if access_log_path != 'off' and access_log_path[0:1] == '/' and access_log_path not in access.paths %}
+{% set _ = access.paths.append(access_log_path) %}
+{% endif %}
+{% endif %}
+{% set raw_error_log = site.error_log | default(nginx_default_error_log | default('/var/log/nginx/error.log')) %}
+{% set error_tokens = (raw_error_log | string | trim).split() %}
+{% if error_tokens | length > 0 %}
+{% set error_log_path = error_tokens[0] %}
+{% if error_log_path != 'off' and error_log_path[0:1] == '/' and error_log_path not in error.paths and error_log_path not in access.paths %}
+{% set _ = error.paths.append(error_log_path) %}
+{% endif %}
+{% endif %}
+{% endfor %}
+{% if access.paths | length > 0 %}
+{{ access.paths | join(' ') }} {
+    size {{ nginx_logrotate_access_max_size | default('200M') }}
+    rotate {{ nginx_logrotate_access_rotate | default(5) }}
+    missingok
+    notifempty
+{% if nginx_logrotate_compress | default(true) | bool %}
+    compress
+{% endif %}
+{% if nginx_logrotate_delaycompress | default(true) | bool and nginx_logrotate_compress | default(true) | bool %}
+    delaycompress
+{% endif %}
+{% if nginx_logrotate_create | default(true) | bool %}
+    create {{ nginx_logrotate_create_mode | default('0640') }} {{ nginx_logrotate_create_owner | default('www-data') }} {{ nginx_logrotate_create_group | default('adm') }}
+{% endif %}
+    sharedscripts
+    postrotate
+        if [ -s /run/nginx.pid ]; then
+            kill -USR1 $(cat /run/nginx.pid)
+        fi
+    endscript
+}
+
+{% endif %}
+{% if error.paths | length > 0 %}
+{{ error.paths | join(' ') }} {
+    size {{ nginx_logrotate_error_max_size | default('50M') }}
+    rotate {{ nginx_logrotate_error_rotate | default(10) }}
+    missingok
+    notifempty
+{% if nginx_logrotate_compress | default(true) | bool %}
+    compress
+{% endif %}
+{% if nginx_logrotate_delaycompress | default(true) | bool and nginx_logrotate_compress | default(true) | bool %}
+    delaycompress
+{% endif %}
+{% if nginx_logrotate_create | default(true) | bool %}
+    create {{ nginx_logrotate_create_mode | default('0640') }} {{ nginx_logrotate_create_owner | default('www-data') }} {{ nginx_logrotate_create_group | default('adm') }}
+{% endif %}
+    sharedscripts
+    postrotate
+        if [ -s /run/nginx.pid ]; then
+            kill -USR1 $(cat /run/nginx.pid)
+        fi
+    endscript
+}
+{% endif %}

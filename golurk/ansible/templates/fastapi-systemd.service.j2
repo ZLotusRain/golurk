@@ -1,0 +1,53 @@
+# Managed by Ansible. Do not edit manually.
+{% set uvicorn_workers = app.workers | default(fastapi_workers | default(1)) | int %}
+{% set fastapi_exec_command -%}
+{% if app.command is defined -%}
+{{ app.command }}
+{%- else -%}
+{{ app.python | default(fastapi_python | default('/usr/bin/python3')) | quote }} -m uvicorn {{ app.module | quote }} --host {{ app.host | default(fastapi_host | default('0.0.0.0')) | quote }} --port {{ (app.port | default(fastapi_port | default(8000)) | string) | quote }}{% if uvicorn_workers > 0 %} --workers {{ uvicorn_workers }}{% endif %}{% if app.reload | default(false) | bool %} --reload{% endif %}{% for arg in app.extra_args | default([]) %} {{ arg | quote }}{% endfor %}
+{%- endif %}
+{%- endset %}
+{% set fastapi_systemd_start_command -%}
+{% if app.load_profile | default(fastapi_load_profile | default(true)) | bool %}[ -f "${HOME}/{{ env_profile_file | default('.golurk_env') }}" ] && . "${HOME}/{{ env_profile_file | default('.golurk_env') }}"; {% endif %}exec {{ fastapi_exec_command | trim }}
+{%- endset %}
+[Unit]
+Description={{ app.description | default(app.name) }}
+After={{ app.after | default(fastapi_systemd_after | default('network-online.target')) }}
+Wants={{ app.wants | default(fastapi_systemd_wants | default('network-online.target')) }}
+
+[Service]
+Type={{ app.type | default('simple') }}
+{% if app.user is defined %}
+User={{ app.user }}
+{% endif %}
+{% if app.group is defined %}
+Group={{ app.group }}
+{% endif %}
+WorkingDirectory={{ app.chdir }}
+{% for key, value in (app.env | default({}) | dictsort) %}
+Environment="{{ key }}={{ (value | string) | replace('\\', '\\\\') | replace('"', '\\"') }}"
+{% endfor %}
+{% for env_file in app.environment_files | default([]) %}
+EnvironmentFile={{ env_file }}
+{% endfor %}
+{% if app.secret_env | default({}) | length > 0 %}
+# EnvironmentChecksum={{ app.secret_env | to_json | hash('sha256') }}
+EnvironmentFile={{ fastapi_secret_env_dir }}/{{ app.name }}.env
+{% endif %}
+ExecStart=/bin/bash -lc {{ fastapi_systemd_start_command | quote }}
+Restart={{ app.restart | default(fastapi_systemd_restart | default('always')) }}
+RestartSec={{ app.restart_sec | default(fastapi_systemd_restart_sec | default(5)) }}
+KillMode={{ app.kill_mode | default(fastapi_systemd_kill_mode | default('control-group')) }}
+KillSignal={{ app.kill_signal | default(fastapi_systemd_kill_signal | default('TERM')) }}
+SendSIGKILL={{ app.send_sigkill | default(fastapi_systemd_send_sigkill | default('yes')) }}
+TimeoutStopSec={{ app.timeout_stop_sec | default(fastapi_systemd_timeout_stop_sec | default(30)) }}
+StandardOutput={{ app.standard_output | default(fastapi_systemd_standard_output | default('journal')) }}
+StandardError={{ app.standard_error | default(fastapi_systemd_standard_error | default('journal')) }}
+{% if app.extra_service_options is defined %}
+{% for line in app.extra_service_options %}
+{{ line }}
+{% endfor %}
+{% endif %}
+
+[Install]
+WantedBy={{ app.wanted_by | default(fastapi_systemd_wanted_by | default('multi-user.target')) }}

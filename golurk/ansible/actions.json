@@ -1,0 +1,106 @@
+{
+  "env": {
+    "GOLURK_ROOT": "{ansible_root}"
+  },
+  "actions": [
+    {
+      "action": "ssh_check",
+      "title": "SSH Connectivity Check",
+      "playbook": "playbooks/checks/ssh_check.yml",
+      "description": "Verify SSH reachability for target nodes.",
+      "needs_inventory": true,
+      "modes": ["syntax_check", "check", "run"],
+      "parameters": [
+        {
+          "name": "play_serial",
+          "title": "Batch Size",
+          "type": "integer",
+          "default": 5,
+          "minimum": 1,
+          "maximum": 50
+        }
+      ]
+    },
+    {
+      "action": "deployment_flow",
+      "title": "Golurk Deployment Flow",
+      "playbook": "playbooks/deployment_flow_action.yml",
+      "description": "Freeze project, configuration, and service identities; execute finite deployment and collect verifiable receipts.",
+      "confirmation": "Confirm the reviewed frozen plan, targets, materials, and service bindings before executing once; failed or unknown results are never auto-retried.",
+      "needs_inventory": true,
+      "modes": ["syntax_check", "check", "run"],
+      "max_targets": 101,
+      "deployment": {
+        "resolver": "resolvers/deployment.py",
+        "snapshot_paths": [
+          "actions.json",
+          "ansible.cfg",
+          "group_vars",
+          "playbooks",
+          "tasks",
+          "templates",
+          "scripts",
+          "plugins",
+          "controller",
+          "resolvers"
+        ],
+        "environment_parameter": "deploy_env"
+      },
+      "parameters": [
+        {
+          "name": "deployment_file",
+          "title": "Frozen DeploymentFlow File",
+          "type": "string",
+          "default": "",
+          "required": false,
+          "max_length": 240,
+          "pattern": "[A-Za-z0-9_./-]+",
+          "description": "Explicit relative deployment declaration file."
+        }
+      ]
+    },
+    {
+      "action": "deploy_fastapi",
+      "title": "Deploy Environment FastAPI App",
+      "playbook": "playbooks/deploy_fastapi.yml",
+      "description": "Resolve environment service and Nginx targets, preview plan, and deploy FastAPI application.",
+      "confirmation": "Deploy code, update FastAPI service, and refresh environment Nginx.",
+      "modes": ["check", "run"],
+      "needs_inventory": true,
+      "max_targets": 100,
+      "deployment": {
+        "resolver": "resolvers/fastapi.py",
+        "snapshot_paths": [
+          "ansible.cfg",
+          "group_vars",
+          "playbooks",
+          "tasks",
+          "templates",
+          "scripts",
+          "plugins",
+          "controller",
+          "resolvers"
+        ],
+        "environment_parameter": "deploy_env"
+      },
+      "parameters": [
+        {
+          "name": "app_name",
+          "title": "Application Name",
+          "type": "string",
+          "default": "",
+          "max_length": 100,
+          "pattern": "[A-Za-z0-9_.-]+"
+        },
+        {
+          "name": "play_serial",
+          "title": "Batch Size",
+          "type": "integer",
+          "default": 1,
+          "minimum": 1,
+          "maximum": 20
+        }
+      ]
+    }
+  ]
+}

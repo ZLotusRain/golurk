@@ -1,0 +1,225 @@
+---
+# Review or apply each inventory host's explicit hostname= variable.
+#
+# Safe default: review only. Applying changes requires both:
+#   -e hostname_action=apply -e hostname_apply_confirm=YES
+- name: Review or apply explicit server hostnames
+  hosts: "{{ hostname_hosts | default('target_servers') }}"
+  gather_facts: false
+  environment:
+    GOLURK_STATE_ROOT: "{{ golurk_state_root | default('/var/lib/golurk/flow') }}"
+  serial: "{{ hostname_play_serial | default(3) }}"
+
+  vars:
+    ansible_become: true
+    hostname_action: review
+    hostname_apply_confirm: ""
+    # Keep localhost rows intact and store the machine hostname on the usual
+    # Debian/Ubuntu 127.0.1.1 loopback alias.
+    hostname_hosts_address: 127.0.1.1
+    hostname_backup_suffix: .golurk-before-hostname-change
+
+  pre_tasks:
+    - name: Validate hostname workflow options
+      ansible.builtin.assert:
+        that:
+          - hostname_action in ['review', 'apply']
+        fail_msg: >-
+          hostname_action must be review or apply.
+      run_once: true
+
+    - name: Require hostname in inventory for every selected server
+      ansible.builtin.assert:
+        that:
+          - hostvars[item].hostname is defined
+          - hostvars[item].hostname is string
+          - hostvars[item].hostname | trim | length > 0
+        fail_msg: >-
+          Missing hostname= for inventory host {{ item }}. Add the desired
+          hostname to that host's inventory line before reviewing or applying.
+      loop: "{{ ansible_play_hosts_all }}"
+      run_once: true
+
+    - name: Collect requested hostnames from inventory
+      ansible.builtin.set_fact:
+        hostname_all_desired: >-
+          {{ ansible_play_hosts_all
+             | map('extract', hostvars, 'hostname')
+             | map('string')
+             | map('trim')
+             | map('lower')
+             | list }}
+      run_once: true
+
+    - name: Require unique requested hostnames
+      ansible.builtin.assert:
+        that:
+          - hostname_all_desired | unique | length == hostname_all_desired | length
+        fail_msg: >-
+          Duplicate hostname= values exist in the selected inventory hosts.
+          Every selected server must have a unique hostname.
+      run_once: true
+
+    - name: Select this server's requested hostname
+      ansible.builtin.set_fact:
+        hostname_desired: "{{ hostvars[inventory_hostname].hostname | string | trim }}"
+
+    - name: Validate this server's requested hostname
+      ansible.builtin.assert:
+        that:
+          - hostname_desired == hostname_desired | lower
+          - hostname_desired | length <= 253
+          - hostname_desired not in ['localhost', 'localhost.localdomain']
+          - hostname_desired is match('^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$')
+        fail_msg: >-
+          Invalid hostname for {{ inventory_hostname }}: {{ hostname_desired }}.
+          Use a lower-case DNS hostname/FQDN with labels no longer than 63 characters.
+
+    - name: Require explicit confirmation before apply mode
+      ansible.builtin.assert:
+        that:
+          - hostname_apply_confirm == 'YES'
+        fail_msg: >-
+          Apply mode is blocked. Review every host first, then rerun with
+          -e hostname_action=apply -e hostname_apply_confirm=YES.
+      when: hostname_action == 'apply'
+      run_once: true
+
+  tasks:
+    - name: Read current static hostname
+      ansible.builtin.command: hostnamectl --static
+      register: hostname_current_static
+      changed_when: false
+      failed_when: hostname_current_static.rc != 0
+
+    - name: Read current runtime hostname
+      ansible.builtin.command: hostname
+      register: hostname_current_runtime
+      changed_when: false
+
+    - name: Read persistent hostname file
+      ansible.builtin.slurp:
+        src: /etc/hostname
+      register: hostname_file_current
+      failed_when: false
+
+    - name: Read hosts file for review
+      ansible.builtin.command: cat -n /etc/hosts
+      register: hostname_hosts_current
+      changed_when: false
+
+    - name: Build the desired hosts entry
+      ansible.builtin.set_fact:
+        hostname_desired_short: "{{ hostname_desired.split('.')[0] }}"
+        hostname_desired_hosts_line: >-
+          {{ [
+               hostname_hosts_address,
+               hostname_desired,
+               hostname_desired.split('.')[0]
+             ] | join(' ') }}
+
+    - name: Show per-server hostname review
+      ansible.builtin.debug:
+        msg:
+          inventory_host: "{{ inventory_hostname }}"
+          connection_host: "{{ ansible_host | default(inventory_hostname) }}"
+          ssh_user: "{{ ansible_user | default('not-set') }}"
+          current_static: "{{ hostname_current_static.stdout | default('') | trim }}"
+          current_runtime: "{{ hostname_current_runtime.stdout | trim }}"
+          current_hostname_file: >-
+            {{ (hostname_file_current.content | default('') | b64decode) | trim }}
+          desired_hostname: "{{ hostname_desired }}"
+          hostname_change_needed: >-
+            {{ hostname_current_static.stdout | default('') | trim != hostname_desired }}
+          desired_hosts_line: "{{ hostname_desired_hosts_line }}"
+          current_hosts_file: "{{ hostname_hosts_current.stdout }}"
+
+    - name: Check persistent hostname file before backup
+      ansible.builtin.stat:
+        path: /etc/hostname
+      register: hostname_file_stat
+      when: hostname_action == 'apply'
+
+    - name: Back up persistent hostname once
+      ansible.builtin.copy:
+        src: /etc/hostname
+        dest: "/etc/hostname{{ hostname_backup_suffix }}"
+        remote_src: true
+        force: false
+        owner: root
+        group: root
+        mode: "0644"
+      when:
+        - hostname_action == 'apply'
+        - hostname_file_stat.stat.exists
+
+    - name: Back up hosts file once
+      ansible.builtin.copy:
+        src: /etc/hosts
+        dest: "/etc/hosts{{ hostname_backup_suffix }}"
+        remote_src: true
+        force: false
+        owner: root
+        group: root
+        mode: "0644"
+      when: hostname_action == 'apply'
+
+    # become=true is the Ansible equivalent of running this command with sudo.
+    - name: Set hostname with hostnamectl
+      ansible.builtin.command:
+        argv:
+          - hostnamectl
+          - set-hostname
+          - "{{ hostname_desired }}"
+      changed_when: hostname_current_static.stdout | default('') | trim != hostname_desired
+      when: hostname_action == 'apply'
+
+    # lineinfile performs the same edit requested for vim /etc/hosts, but is
+    # deterministic, reviewable with --check --diff, and safe to rerun. Match
+    # the 127.0.0.1/127.0.1.1 row containing the current hostname, rather than
+    # blindly changing a localhost-only row. Repeated old aliases are replaced
+    # by the desired canonical-name and alias fields used by these servers.
+    - name: Set local hostname mapping in hosts file
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        regexp: >-
+          ^127\.0\.(?:0\.1|1\.1)[ \t]+(?:\S+[ \t]+)*{{
+            hostname_current_static.stdout | trim | regex_escape
+          }}(?:[ \t]+\S+)*[ \t]*$
+        line: "{{ hostname_desired_hosts_line }}"
+        insertafter: '^127\.0\.(?:0\.1|1\.1)[ \\t]+localhost(?:[ \\t].*)?$'
+        state: present
+        create: false
+      when: hostname_action == 'apply'
+
+    - name: Verify applied static hostname
+      ansible.builtin.command: hostnamectl --static
+      register: hostname_applied_static
+      changed_when: false
+      when:
+        - hostname_action == 'apply'
+        - not ansible_check_mode
+
+    - name: Verify applied hosts entry
+      ansible.builtin.command:
+        argv:
+          - getent
+          - hosts
+          - "{{ hostname_desired }}"
+      register: hostname_applied_getent
+      changed_when: false
+      when:
+        - hostname_action == 'apply'
+        - not ansible_check_mode
+
+    - name: Assert applied hostname state
+      ansible.builtin.assert:
+        that:
+          - hostname_applied_static.stdout | trim == hostname_desired
+          - hostname_applied_getent.stdout | trim | length > 0
+        fail_msg: >-
+          Hostname verification failed on {{ inventory_hostname }};
+          expected={{ hostname_desired }}.
+      when:
+        - hostname_action == 'apply'
+        - not ansible_check_mode

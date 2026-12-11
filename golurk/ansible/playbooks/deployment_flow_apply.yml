@@ -1,0 +1,237 @@
+---
+- import_playbook: deployment_flow.yml
+
+- name: Execute the reviewed sequential deployment chain
+  hosts: deployment_flow_targets
+  gather_facts: false
+  environment:
+    GOLURK_STATE_ROOT: "{{ golurk_state_root | default('/var/lib/golurk/flow') }}"
+  serial: 1
+  become: true
+  tags: [apply]
+  vars:
+    ansible_become: true
+    ansible_become_user: root
+    frozen_deployment: "{{ hostvars['localhost'].deployment_flow_plan }}"
+    deployment_host: "{{ frozen_deployment.hosts[inventory_hostname] }}"
+    deployment_instances: "{{ (frozen_deployment.flow_plan.instances if frozen_deployment.flow_plan is mapping else []) | selectattr('node', 'equalto', inventory_hostname) | list }}"
+    deployment_runtime_root: "/opt/golurk/runtime/{{ frozen_deployment.implementation_digest }}"
+    deployment_runtime_stage: "/opt/golurk/runtime/.stage-{{ frozen_deployment.implementation_digest }}-{{ deployment_run_id }}"
+    deployment_runtime_publish_script: |
+      import fcntl, hashlib, json, os, shutil, stat, sys, time
+      from pathlib import Path
+      stage, final = map(Path, sys.argv[1:3])
+      members = json.loads(sys.argv[3])
+      def refuse():
+          raise ValueError('runtime_material_unconfirmed')
+      def private_directory(path):
+          info = path.lstat()
+          if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+              refuse()
+      def verify(path):
+          private_directory(path)
+          entries = {item.relative_to(path).as_posix(): item for item in path.rglob('*')}
+          if set(entries) != set(members) | {'golurk_flow'}:
+              refuse()
+          private_directory(entries.pop('golurk_flow'))
+          for name, item in entries.items():
+              info = item.lstat()
+              if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid()
+                      or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > 1024 * 1024):
+                  refuse()
+              if hashlib.sha256(item.read_bytes()).hexdigest() != members[name]:
+                  refuse()
+      try:
+          if (not stage.is_absolute() or not final.is_absolute() or stage.parent != final.parent
+                  or stage == final or not stage.name.startswith('.stage-')
+                  or any(part.is_symlink() for path in (stage, final) for part in (path, *path.parents))):
+              refuse()
+          private_directory(final.parent)
+          verify(stage)
+          lock = os.open(final.parent / '.runtime-publish.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+          try:
+              info = os.fstat(lock)
+              if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600:
+                  refuse()
+              deadline = time.monotonic() + 10
+              while True:
+                  try:
+                      fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                      break
+                  except BlockingIOError:
+                      if time.monotonic() >= deadline:
+                          refuse()
+                      time.sleep(0.05)
+              if final.exists() or final.is_symlink():
+                  verify(final)
+                  shutil.rmtree(stage)
+                  result = 'reused_verified_runtime'
+              else:
+                  os.rename(stage, final)
+                  parent = os.open(final.parent, os.O_RDONLY | os.O_DIRECTORY)
+                  try:
+                      os.fsync(parent)
+                  finally:
+                      os.close(parent)
+                  result = 'published_verified_runtime'
+          finally:
+              os.close(lock)
+          print(result)
+      except (OSError, ValueError, KeyError, TypeError):
+          print('runtime_material_unconfirmed', file=sys.stderr)
+          sys.exit(2)
+    deployment_state_root: "{{ golurk_state_root | default('/var/lib/golurk/flow') }}"
+    deployment_request_path: "{{ deployment_state_root }}/requests/deployment-{{ deployment_run_id }}-{{ inventory_hostname }}.json"
+    deployment_result_path: "{{ deployment_state_root }}/results/deployment-{{ deployment_run_id }}-{{ inventory_hostname }}.json"
+  pre_tasks:
+    - name: Require the full reviewed target set and real execution
+      ansible.builtin.assert:
+        that:
+          - not ansible_check_mode
+          - expected_deployment_revision is defined
+          - expected_deployment_revision == frozen_deployment.revision
+          - not frozen_deployment.simulation
+          - deployment_operation_id is defined
+          - deployment_operation_id is match('^[A-Za-z0-9_.-]{1,100}$')
+          - deployment_run_id is defined
+          - deployment_run_id is match('^[A-Za-z0-9-]{1,100}$')
+          - deployment_result_directory is defined
+          - (deployment_environment | string) == (frozen_deployment.environment | string)
+          - inventory_hostname in groups[frozen_deployment.target_group]
+          - ansible_play_hosts_all | sort == frozen_deployment.targets | list | sort
+        fail_msg: 'Apply requires the reviewed revision, exact environment and role targets, and operation references.'
+
+  tasks:
+    - name: Create protected staging and receipt directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: '0700'
+      loop:
+        - "{{ deployment_runtime_root | dirname }}"
+        - "{{ deployment_runtime_stage }}"
+        - "{{ deployment_state_root }}"
+        - "{{ deployment_state_root }}/requests"
+        - "{{ deployment_state_root }}/results"
+
+    - name: Verify the controller-owned fixed runtime archive
+      ansible.builtin.stat:
+        path: "{{ deployment_runtime_archive.path }}"
+        follow: false
+        checksum_algorithm: sha256
+      delegate_to: localhost
+      become: false
+      vars:
+        ansible_become: false
+      register: deployment_runtime_archive_stat
+
+    - name: Require unchanged fixed archive bytes before extraction
+      ansible.builtin.assert:
+        that:
+          - deployment_runtime_archive_stat.stat.isreg | default(false)
+          - not (deployment_runtime_archive_stat.stat.islnk | default(false))
+          - deployment_runtime_archive_stat.stat.checksum == deployment_runtime_archive.sha256
+          - deployment_runtime_archive_stat.stat.mode == '0600'
+        fail_msg: 'The controller runtime archive differs from its reviewed source.'
+
+    - name: Transfer the fixed runtime in one archive
+      ansible.builtin.unarchive:
+        src: "{{ deployment_runtime_archive.path }}"
+        dest: "{{ deployment_runtime_stage }}"
+        owner: root
+        group: root
+
+    - name: Verify and atomically publish the complete runtime
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -I
+          - -B
+          - -c
+          - "{{ deployment_runtime_publish_script }}"
+          - "{{ deployment_runtime_stage }}"
+          - "{{ deployment_runtime_root }}"
+          - "{{ deployment_runtime_archive.members | to_json }}"
+      register: deployment_runtime_publication
+      changed_when: deployment_runtime_publication.stdout == 'published_verified_runtime'
+      timeout: 30
+
+    - name: Execute the host chain while preserving its receipt
+      block:
+        - name: Validate host resources and reserve the release and instance scope
+          ansible.builtin.include_tasks: ../tasks/deployment_flow_command.yml
+          vars:
+            deployment_command: begin
+
+        - name: Run each project in declared order
+          ansible.builtin.include_tasks: ../tasks/deployment_flow_project.yml
+          loop: "{{ deployment_host.projects }}"
+          loop_control:
+            loop_var: deployment_project
+            label: "{{ deployment_project.name }}"
+          vars:
+            deployment_sync_stage: "{{ deployment_host.stages | selectattr('id', 'equalto', 'project.' ~ deployment_project.name ~ '.sync') | first }}"
+            deployment_dependencies_stage: "{{ deployment_host.stages | selectattr('id', 'equalto', 'project.' ~ deployment_project.name ~ '.dependencies') | first }}"
+
+        - name: Stage selected environments under the same reservation
+          ansible.builtin.include_tasks: ../tasks/deployment_flow_environment.yml
+
+        - name: Run the existing protected Instance Flow executor
+          ansible.builtin.include_tasks: ../tasks/deployment_flow_command.yml
+          vars:
+            deployment_command: flow
+            deployment_command_timeout: "{{ (deployment_host.stages | selectattr('id', 'equalto', 'instances.apply') | first).timeout_seconds | int + 15 }}"
+
+        - name: Execute each frozen managed service operation
+          ansible.builtin.include_tasks: ../tasks/deployment_flow_command.yml
+          loop: "{{ deployment_host.services | default([]) }}"
+          loop_control:
+            loop_var: deployment_service
+            label: "{{ deployment_service.name }}:{{ deployment_service.operation }}"
+          vars:
+            deployment_command: service
+            deployment_command_arguments:
+              service_name: "{{ deployment_service.name }}"
+              stage_id: "service.{{ deployment_service.name }}.{{ deployment_service.operation }}"
+
+        - name: Check final resources and close the host receipt
+          ansible.builtin.include_tasks: ../tasks/deployment_flow_command.yml
+          vars:
+            deployment_command: finalize
+      rescue:
+        - name: Reconcile failed stages and retain unknown reservations
+          ansible.builtin.include_tasks: ../tasks/deployment_flow_command.yml
+          vars:
+            deployment_command: finalize
+            deployment_command_allow_failure: true
+
+        - name: Report the host chain as unsuccessful
+          ansible.builtin.fail:
+            msg: 'Host deployment did not complete successfully; use its durable receipt to distinguish failed, skipped, and unknown stages.'
+      always:
+        - name: Refresh the durable receipt without advancing or releasing stages
+          block:
+            - name: Query the existing host receipt
+              ansible.builtin.include_tasks: ../tasks/deployment_flow_command.yml
+              vars:
+                deployment_command: query
+                deployment_command_allow_failure: true
+          rescue:
+            - name: Retain the last available receipt when querying is unavailable
+              ansible.builtin.debug:
+                msg: 'Host receipt refresh was unavailable; the controller must classify missing current evidence as unknown.'
+
+        - name: Inspect the host result without inventing missing evidence
+          ansible.builtin.stat:
+            path: "{{ deployment_result_path }}"
+            follow: false
+          register: deployment_result_stat
+
+        - name: Fetch the known host result for partial-result aggregation
+          ansible.builtin.fetch:
+            src: "{{ deployment_result_path }}"
+            dest: "{{ deployment_result_directory }}/{{ inventory_hostname }}.json"
+            flat: true
+          when: deployment_result_stat.stat.isreg | default(false)

@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "golurk"
+version = "0.3.0"
+description = "Multi-environment deployment workspaces, frozen plans, finite execution, and verifiable service recovery"
+readme = "README.md"
+requires-python = ">=3.11"
+authors = [{ name = "LotusRain", email = "1161525789@qq.com" }]
+dependencies = [
+    "ansible-core>=2.15,<2.22",
+    "PyYAML>=6.0",
+    "packaging>=23.0",
+]
+
+[project.scripts]
+golurk = "golurk.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["golurk*"]
+
+[tool.setuptools.package-data]
+golurk = [
+    "ansible/ansible.cfg",
+    "ansible/actions.json",
+    "ansible/group_vars/*.yml",
+    "ansible/plugins/*/*.py",
+    "ansible/playbooks/*.yml",
+    "ansible/playbooks/*/*.yml",
+    "ansible/tasks/*.yml",
+    "ansible/templates/*.j2",
+    "ansible/controller/*.py",
+    "ansible/resolvers/*.py",
+    "ansible/scripts/*.py",
+    "ansible/scripts/*.sh",
+    "ansible/scripts/golurk_flow/*.py",
+]

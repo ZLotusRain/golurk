@@ -1,0 +1,53 @@
+---
+- name: Request authorization for instance environment staging
+  ansible.builtin.include_tasks: deployment_flow_command.yml
+  vars:
+    deployment_command: stage-begin
+    deployment_command_arguments:
+      stage_id: instances.environment
+
+- name: Keep environment authorization stable across command responses
+  ansible.builtin.set_fact:
+    deployment_environment_authorized: "{{ deployment_response.stage_status == 'ready' }}"
+
+- name: Stage only the selected immutable instance environments
+  when: deployment_environment_authorized | bool
+  block:
+    - name: Materialize the selected environments under the parent reservation
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -B
+          - -m
+          - golurk_flow.environment_stage
+        chdir: "{{ deployment_runtime_root }}"
+        stdin: >-
+          {{ {'proof': {'plan': frozen_deployment, 'node': inventory_hostname,
+                       'flow_run_id': deployment_run_id, 'operation_id': deployment_operation_id,
+                       'stage_id': 'instances.environment'},
+              'values': golurk_flow_environments} | to_json }}
+      no_log: true
+      timeout: "{{ (deployment_host.stages | selectattr('id', 'equalto', 'instances.environment') | first).timeout_seconds | int }}"
+
+    - name: Confirm environment digests before instance execution
+      ansible.builtin.include_tasks: deployment_flow_command.yml
+      vars:
+        deployment_command: stage-finish
+        deployment_command_arguments:
+          stage_id: instances.environment
+          status: success
+          reason: environment_task_completed
+  rescue:
+    - name: Preserve the incomplete environment stage
+      ansible.builtin.include_tasks: deployment_flow_command.yml
+      vars:
+        deployment_command: stage-finish
+        deployment_command_allow_failure: true
+        deployment_command_arguments:
+          stage_id: instances.environment
+          status: unknown
+          reason: environment_task_failed
+
+    - name: Stop instance execution after incomplete environment staging
+      ansible.builtin.fail:
+        msg: 'Instance environment staging did not complete successfully; reconcile its receipt before retrying.'

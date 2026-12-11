@@ -1,0 +1,164 @@
+---
+- name: Control FastAPI services
+  hosts: "{{ target_group | default('target_servers') }}"
+  gather_facts: false
+  environment:
+    GOLURK_STATE_ROOT: "{{ golurk_state_root | default('/var/lib/golurk/flow') }}"
+  serial: "{{ play_serial | default(1) }}"
+  become: "{{ fastapi_become | default(false) | bool }}"
+
+  vars_files:
+    - "{{ fastapi_config_file | default(golurk_config_root ~ '/apps/fastapi/fastapi.yml') }}"
+
+  vars:
+    fastapi_config_root: >-
+      {{
+        (fastapi_config_file | dirname)
+        if fastapi_config_file is defined
+        else golurk_config_root ~ '/apps/fastapi'
+      }}
+    fastapi_default_backend: "{{ fastapi_backend | default('systemd') }}"
+
+  tasks:
+    - name: Load FastAPI application and environment configuration
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/../../tasks/fastapi_load_config.yml"
+
+    - name: Build FastAPI app name filter
+      ansible.builtin.set_fact:
+        fastapi_app_filter: "{{ (fastapi_app_names | default('') | string).split(',') | map('trim') | reject('equalto', '') | list }}"
+
+    - name: Validate FastAPI backend, action, and app definitions
+      ansible.builtin.assert:
+        that:
+          - fastapi_default_backend in ['systemd', 'standalone']
+          - fastapi_action in ['start', 'stop', 'restart', 'status', 'reload', 'enable', 'disable']
+          - fastapi_apps is defined
+          - fastapi_apps | length > 0
+          - fastapi_apps | map(attribute='backend') | select('defined') | difference(['systemd', 'standalone']) | list | length == 0
+          - fastapi_app_filter | difference(fastapi_apps | map(attribute='name') | list) | length == 0
+        fail_msg: >-
+          fastapi_backend must be systemd or standalone. systemd actions: start/stop/restart/reload/status/enable/disable;
+          standalone actions: start/stop/restart/status. Check configs/fastapi/.
+
+    - name: Select FastAPI apps and gather required facts
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/../../tasks/fastapi_select_apps.yml"
+
+    - name: Inspect effective FastAPI systemd identities before mutation
+      ansible.builtin.include_tasks: ../../tasks/legacy_service_runtime_guard.yml
+      loop: "{{ fastapi_selected_apps }}"
+      loop_control:
+        loop_var: legacy_selected_app
+        label: "{{ legacy_selected_app.name }}"
+      vars:
+        legacy_effective_service_name: "{{ legacy_selected_app.name }}"
+        legacy_unit_directory: "{{ fastapi_systemd_unit_dir | default('/etc/systemd/system') }}"
+        legacy_allow_missing_unit: false
+      when:
+        - legacy_selected_app.backend | default(fastapi_default_backend) == 'systemd'
+        - fastapi_action != 'status'
+
+    - name: Ensure standalone FastAPI runtime directories exist
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - "{{ fastapi_runtime_dir }}"
+        - "{{ fastapi_pid_dir }}"
+        - "{{ fastapi_log_dir }}"
+      when: >-
+        fastapi_selected_apps | length > 0
+        and (
+          fastapi_default_backend == 'standalone'
+          or (fastapi_selected_apps | selectattr('backend', 'defined') | selectattr('backend', 'equalto', 'standalone') | list | length > 0)
+        )
+
+    - name: Render standalone FastAPI runner scripts
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../../templates/fastapi-runner.sh.j2"
+        dest: "{{ fastapi_runtime_dir }}/{{ app.name }}.sh"
+        mode: "0755"
+      loop: "{{ fastapi_selected_apps }}"
+      loop_control:
+        label: "{{ app.name }}"
+        loop_var: app
+      when:
+        - app.backend | default(fastapi_default_backend) == 'standalone'
+      register: rendered_fastapi_runners
+
+    - name: Run standalone FastAPI control action
+      ansible.builtin.command:
+        argv:
+          - "{{ item.dest }}"
+          - "{{ fastapi_action }}"
+      changed_when: fastapi_action in ['start', 'stop', 'restart']
+      failed_when: >-
+        fastapi_action != 'status' and fastapi_standalone_control_result.rc != 0
+      loop: "{{ rendered_fastapi_runners.results | default([]) }}"
+      loop_control:
+        label: "{{ item.app.name | default('unknown') }}"
+      register: fastapi_standalone_control_result
+      when:
+        - item.app.backend | default(fastapi_default_backend) == 'standalone'
+        - not item.skipped | default(false)
+
+    - name: Print standalone FastAPI status
+      ansible.builtin.debug:
+        msg: "{{ item.stdout_lines }}"
+      loop: "{{ fastapi_standalone_control_result.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item.app.name | default('unknown') }}"
+      when:
+        - item.item.app.backend | default(fastapi_default_backend) == 'standalone'
+        - fastapi_action == 'status'
+        - not item.skipped | default(false)
+
+    - name: Manage FastAPI systemd runtime state
+      ansible.builtin.systemd:
+        name: "{{ app.name }}.service"
+        state: "{{ {'start':'started','stop':'stopped','restart':'restarted','reload':'reloaded'}[fastapi_action] }}"
+      loop: "{{ fastapi_selected_apps }}"
+      loop_control:
+        label: "{{ app.name }}"
+        loop_var: app
+      when:
+        - app.backend | default(fastapi_default_backend) == 'systemd'
+        - fastapi_action in ['start', 'stop', 'restart', 'reload']
+
+    - name: Enable or disable FastAPI systemd services
+      ansible.builtin.systemd:
+        name: "{{ app.name }}.service"
+        enabled: "{{ fastapi_action == 'enable' }}"
+      loop: "{{ fastapi_selected_apps }}"
+      loop_control:
+        label: "{{ app.name }}"
+        loop_var: app
+      when:
+        - app.backend | default(fastapi_default_backend) == 'systemd'
+        - fastapi_action in ['enable', 'disable']
+
+    - name: Show FastAPI systemd status
+      ansible.builtin.shell: |
+        systemctl --no-pager --full status {{ (app.name ~ '.service') | quote }} || true
+      args:
+        executable: /bin/bash
+      changed_when: false
+      loop: "{{ fastapi_selected_apps }}"
+      loop_control:
+        label: "{{ app.name }}"
+        loop_var: app
+      register: fastapi_systemd_status_result
+      when:
+        - app.backend | default(fastapi_default_backend) == 'systemd'
+        - fastapi_action == 'status'
+
+    - name: Print FastAPI systemd status
+      ansible.builtin.debug:
+        msg: "{{ item.stdout_lines }}"
+      loop: "{{ fastapi_systemd_status_result.results | default([]) }}"
+      loop_control:
+        label: "{{ item.app.name | default('unknown') }}"
+      when:
+        - item.app.backend | default(fastapi_default_backend) == 'systemd'
+        - fastapi_action == 'status'
+        - not item.skipped | default(false)

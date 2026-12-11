@@ -1,0 +1,356 @@
+---
+- name: Apply Nginx reverse proxy
+  hosts: "{{ nginx_hosts | default(nginx_target_group | default('nginx_servers')) }}"
+  gather_facts: false
+  environment:
+    GOLURK_STATE_ROOT: "{{ golurk_state_root | default('/var/lib/golurk/flow') }}"
+  serial: "{{ play_serial | default(1) }}"
+  become: "{{ nginx_become | default(true) | bool }}"
+
+  vars_files:
+    - "{{ nginx_config_file | default(golurk_config_root ~ '/apps/nginx/nginx.yml') }}"
+
+  vars:
+    nginx_config_root: >-
+      {{
+        (nginx_config_file | dirname)
+        if nginx_config_file is defined
+        else golurk_config_root ~ '/apps/nginx'
+      }}
+
+  tasks:
+    - name: Load Nginx site and environment configuration
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/../../tasks/nginx_load_config.yml"
+
+    - name: Build Nginx site name filter
+      ansible.builtin.set_fact:
+        nginx_site_filter: "{{ (nginx_site_names | default('') | string).split(',') | map('trim') | reject('equalto', '') | list }}"
+
+    - name: Validate Nginx site list
+      ansible.builtin.assert:
+        that:
+          - nginx_sites is defined
+          - nginx_sites | type_debug == 'list'
+          - nginx_sites | length > 0
+        fail_msg: "Invalid Nginx config. Check configs/nginx/."
+
+    - name: Select Nginx sites to apply
+      ansible.builtin.set_fact:
+        nginx_selected_sites: >-
+          {{
+            (nginx_effective_sites | selectattr('name', 'in', nginx_enabled_sites) | list)
+            if (nginx_site_filter | length == 0)
+            else (
+              nginx_effective_sites
+              | selectattr('name', 'in', nginx_enabled_sites)
+              | selectattr('name', 'in', nginx_site_filter)
+              | list
+            )
+          }}
+
+    - name: Validate selected Nginx sites exist
+      ansible.builtin.assert:
+        that:
+          - nginx_site_filter | difference(nginx_enabled_sites) | length == 0
+          - nginx_selected_sites | length > 0 or nginx_enabled_sites | length == 0
+        fail_msg: >-
+          nginx_site_names contains unknown site(s):
+          {{ nginx_site_filter | difference(nginx_enabled_sites) | join(', ') }}
+
+    - name: Validate selected Nginx site definitions
+      ansible.builtin.assert:
+        that:
+          - item.name is defined
+          - item.name is match('^[A-Za-z0-9_.-]+$')
+          - item.upstreams is defined
+          - item.upstreams | length > 0
+          - item.enabled_upstreams is defined
+          - item.enabled_upstreams | type_debug == 'list'
+          - item.enabled_upstreams | difference(item.upstreams | map(attribute='name') | list) | length == 0
+          - item.enabled_upstreams | length > 0
+          - item.locations is defined
+          - item.locations | length > 0
+        fail_msg: "Invalid Nginx site definition: {{ item }}"
+      loop: "{{ nginx_selected_sites }}"
+      loop_control:
+        label: "{{ item.name | default('unknown') }}"
+
+    - name: Validate selected Nginx upstream definitions
+      ansible.builtin.assert:
+        that:
+          - item.1.name is defined
+          - item.1.name is match('^[A-Za-z0-9_]+$')
+          - (item.1.servers | default([]) | length == 0) or (nginx_allow_explicit_servers | default(false) | bool)
+          - >-
+            ((item.1.servers | default([])) | length > 0)
+            or
+            (
+              deployment_environment is defined
+              and (upstream_environment_hosts | length > 0)
+            )
+        fail_msg: >-
+          Invalid upstream {{ item.1.name | default('unknown') }} in site {{ item.0.name }}.
+          Check environments and define upstream.servers, or put backend hosts
+          in inventory group [{{ upstream_group_name }}].
+      vars:
+        upstream_group_name: "{{ item.1.group | default(nginx_default_upstream_group) }}"
+        upstream_environment_hosts: >-
+          {{
+            groups[upstream_group_name]
+            | default([])
+            | map('extract', hostvars)
+            | selectattr('deployment_environment', 'defined')
+            | selectattr('deployment_environment', 'equalto', deployment_environment)
+            | list
+          }}
+      loop: "{{ query('ansible.builtin.subelements', nginx_selected_sites, 'upstreams', {'skip_missing': True}) }}"
+      loop_control:
+        label: "{{ item.0.name }}:{{ item.1.name | default('unknown') }}"
+      when: item.1.name in item.0.enabled_upstreams
+
+    - name: Check enabled Nginx upstream backends
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/../../tasks/nginx_check_upstream.yml"
+      vars:
+        nginx_upstream: "{{ item.1 }}"
+      loop: "{{ query('ansible.builtin.subelements', nginx_selected_sites, 'upstreams', {'skip_missing': True}) }}"
+      loop_control:
+        label: "{{ item.0.name }}:{{ item.1.name }}"
+      when:
+        - item.1.name in item.0.enabled_upstreams
+        - item.1.servers | default([]) | length == 0
+
+    - name: Validate selected Nginx location definitions
+      ansible.builtin.assert:
+        that:
+          - item.1.path is defined
+          - item.1.path | length > 0
+          - item.1.upstream is defined
+          - item.1.upstream in (item.0.upstreams | map(attribute='name') | list)
+        fail_msg: "Invalid location in site {{ item.0.name }}: {{ item.1 }}"
+      loop: "{{ query('ansible.builtin.subelements', nginx_selected_sites, 'locations', {'skip_missing': True}) }}"
+      loop_control:
+        label: "{{ item.0.name }}:{{ item.1.path | default('unknown') }}"
+
+    - name: Install Nginx
+      ansible.builtin.apt:
+        name: "{{ nginx_package_name | default('nginx') }}"
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Install logrotate for Nginx log size limits
+      ansible.builtin.apt:
+        name: logrotate
+        state: present
+      when: nginx_manage_logrotate | default(true) | bool
+
+    - name: Render Nginx kernel tuning
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../../templates/nginx-sysctl.conf.j2"
+        dest: "{{ nginx_sysctl_file }}"
+        owner: root
+        group: root
+        mode: "0644"
+      register: nginx_sysctl_config
+      when: nginx_manage_sysctl | default(true) | bool
+
+    - name: Apply Nginx kernel tuning
+      ansible.builtin.command: "sysctl -p {{ nginx_sysctl_file }}"
+      changed_when: false
+      when:
+        - nginx_manage_sysctl | default(true) | bool
+        - nginx_sysctl_config is defined
+        - nginx_sysctl_config.changed
+
+    - name: Ensure Nginx systemd override directory exists
+      ansible.builtin.file:
+        path: "{{ nginx_systemd_override_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      when: nginx_manage_systemd_override | default(true) | bool
+
+    - name: Render Nginx systemd file descriptor limit
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../../templates/nginx-systemd-override.conf.j2"
+        dest: "{{ nginx_systemd_override_file }}"
+        owner: root
+        group: root
+        mode: "0644"
+      register: nginx_systemd_override
+      when: nginx_manage_systemd_override | default(true) | bool
+
+    - name: Reload systemd when Nginx override changed
+      ansible.builtin.systemd:
+        daemon_reload: true
+      when:
+        - nginx_manage_systemd_override | default(true) | bool
+        - nginx_systemd_override is defined
+        - nginx_systemd_override.changed
+
+    - name: Create Nginx candidate configuration directory
+      ansible.builtin.tempfile:
+        state: directory
+        suffix: -golurk-nginx
+      register: nginx_candidate_dir
+      when:
+        - nginx_manage_global_config | default(true) | bool
+        - not ansible_check_mode
+
+    - name: Create candidate sites directory
+      ansible.builtin.file:
+        path: "{{ nginx_candidate_dir.path }}/sites-enabled"
+        state: directory
+        mode: "0755"
+      when:
+        - nginx_manage_global_config | default(true) | bool
+        - not ansible_check_mode
+
+    - name: Render candidate global Nginx config
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../../templates/nginx.conf.j2"
+        dest: "{{ nginx_candidate_dir.path }}/nginx.conf"
+        mode: "0644"
+      vars:
+        nginx_sites_include: "{{ nginx_candidate_dir.path }}/sites-enabled/*"
+      when:
+        - nginx_manage_global_config | default(true) | bool
+        - not ansible_check_mode
+
+    - name: Render candidate Nginx site configs
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../../templates/nginx-site.conf.j2"
+        dest: "{{ nginx_candidate_dir.path }}/sites-enabled/{{ site.name }}"
+        mode: "0644"
+      loop: "{{ nginx_selected_sites }}"
+      loop_control:
+        loop_var: site
+        label: "{{ site.name }}"
+      when:
+        - nginx_manage_global_config | default(true) | bool
+        - not ansible_check_mode
+
+    - name: Validate complete Nginx candidate configuration
+      ansible.builtin.command:
+        argv:
+          - nginx
+          - -t
+          - -c
+          - "{{ nginx_candidate_dir.path }}/nginx.conf"
+      changed_when: false
+      when:
+        - nginx_manage_global_config | default(true) | bool
+        - not ansible_check_mode
+
+    - name: Remove Nginx candidate configuration
+      ansible.builtin.file:
+        path: "{{ nginx_candidate_dir.path }}"
+        state: absent
+      when:
+        - nginx_manage_global_config | default(true) | bool
+        - not ansible_check_mode
+
+    - name: Render global Nginx high-concurrency config
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../../templates/nginx.conf.j2"
+        dest: "/etc/nginx/nginx.conf"
+        owner: root
+        group: root
+        mode: "0644"
+        backup: true
+      register: nginx_global_config
+      when: nginx_manage_global_config | default(true) | bool
+
+    - name: Render selected Nginx site configs
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../../templates/nginx-site.conf.j2"
+        dest: "/etc/nginx/sites-available/{{ site.name }}"
+        owner: root
+        group: root
+        mode: "0644"
+        backup: true
+      register: nginx_site_configs
+      loop: "{{ nginx_selected_sites }}"
+      loop_control:
+        loop_var: site
+        label: "{{ site.name }}"
+
+    - name: Render Nginx logrotate config
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../../templates/nginx-logrotate.conf.j2"
+        dest: "{{ nginx_logrotate_file }}"
+        owner: root
+        group: root
+        mode: "0644"
+      vars:
+        nginx_logrotate_sites: "{{ nginx_selected_sites }}"
+      when: nginx_manage_logrotate | default(true) | bool
+
+    - name: Enable selected Nginx sites
+      ansible.builtin.file:
+        src: "/etc/nginx/sites-available/{{ site.name }}"
+        dest: "/etc/nginx/sites-enabled/{{ site.name }}"
+        state: link
+        force: true
+        owner: root
+        group: root
+      register: nginx_site_links
+      loop: "{{ nginx_selected_sites }}"
+      loop_control:
+        loop_var: site
+        label: "{{ site.name }}"
+
+    - name: Disable managed Nginx sites not enabled in this environment
+      ansible.builtin.file:
+        path: "/etc/nginx/sites-enabled/{{ site.name }}"
+        state: absent
+      register: nginx_disabled_site_links
+      loop: "{{ nginx_effective_sites | rejectattr('name', 'in', nginx_enabled_sites) | list }}"
+      loop_control:
+        loop_var: site
+        label: "{{ site.name }}"
+      when: nginx_site_filter | length == 0
+
+    - name: Remove default Nginx site
+      ansible.builtin.file:
+        path: "/etc/nginx/sites-enabled/default"
+        state: absent
+      register: nginx_default_site_removed
+      when: nginx_remove_default_site | default(true) | bool
+
+    - name: Test Nginx configuration
+      ansible.builtin.command: nginx -t
+      changed_when: false
+
+    - name: Ensure Nginx is enabled and started
+      ansible.builtin.service:
+        name: "{{ nginx_service_name | default('nginx') }}"
+        enabled: true
+        state: started
+
+    - name: Restart Nginx when service limits changed
+      ansible.builtin.service:
+        name: "{{ nginx_service_name | default('nginx') }}"
+        state: restarted
+      when: >-
+        nginx_force_restart | default(false) | bool
+        or (nginx_systemd_override is defined and nginx_systemd_override.changed)
+
+    - name: Reload Nginx when config changed
+      ansible.builtin.service:
+        name: "{{ nginx_service_name | default('nginx') }}"
+        state: reloaded
+      when: >-
+        not (
+          nginx_force_restart | default(false) | bool
+          or (nginx_systemd_override is defined and nginx_systemd_override.changed)
+        )
+        and (
+          nginx_force_reload | default(false) | bool
+          or (nginx_global_config is defined and nginx_global_config.changed)
+          or nginx_site_configs.changed
+          or nginx_site_links.changed
+          or (nginx_disabled_site_links is defined and nginx_disabled_site_links.changed)
+          or (nginx_default_site_removed is defined and nginx_default_site_removed.changed)
+        )

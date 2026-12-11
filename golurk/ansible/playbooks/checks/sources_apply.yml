@@ -1,0 +1,109 @@
+---
+- name: Apply package mirror environment
+  hosts: "{{ target_group | default('target_servers') }}"
+  gather_facts: false
+  environment:
+    GOLURK_STATE_ROOT: "{{ golurk_state_root | default('/var/lib/golurk/flow') }}"
+  serial: "{{ play_serial | default(1) }}"
+
+  tasks:
+    - name: Check global uv mirror configuration
+      become: true
+      vars:
+        ansible_become: true
+      ansible.builtin.shell: |
+        set -Eeuo pipefail
+        config=/etc/uv/uv.toml
+        expected_index={{ uv_index_url | quote }}
+
+        [ -r "$config" ] || exit 1
+        if grep -Fqx "url = \"$expected_index\"" "$config" \
+          && grep -Fqx 'default = true' "$config"; then
+          exit 0
+        fi
+        grep -Fqx "index-url = \"$expected_index\"" "$config"
+      args:
+        executable: /bin/bash
+      register: uv_global_mirror_check
+      changed_when: false
+      failed_when: false
+      tags:
+        - global_python_mirrors
+
+    - name: Ensure global uv configuration directory exists
+      become: true
+      vars:
+        ansible_become: true
+      ansible.builtin.file:
+        path: /etc/uv
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      tags:
+        - global_python_mirrors
+
+    - name: Persist global uv mirror configuration
+      become: true
+      vars:
+        ansible_become: true
+      ansible.builtin.copy:
+        dest: /etc/uv/uv.toml
+        content: |
+          [[index]]
+          url = "{{ uv_index_url }}"
+          default = true
+        owner: root
+        group: root
+        mode: "0644"
+      tags:
+        - global_python_mirrors
+
+    - name: Persist global pip mirror configuration
+      become: true
+      vars:
+        ansible_become: true
+      ansible.builtin.ini_file:
+        path: /etc/pip.conf
+        section: global
+        option: index-url
+        value: "{{ uv_index_url }}"
+        no_extra_spaces: true
+        create: true
+        owner: root
+        group: root
+        mode: "0644"
+      tags:
+        - global_python_mirrors
+
+    - name: Persist package mirror environment in profile
+      ansible.builtin.blockinfile:
+        path: "~/{{ env_profile_file | default('.golurk_env') }}"
+        create: true
+        mode: "0600"
+        marker: "# {mark} ANSIBLE MANAGED PACKAGE MIRRORS"
+        block: |
+          export UV_DEFAULT_INDEX="{{ uv_index_url }}"
+          export UV_INDEX_URL="{{ uv_index_url }}"
+          export UV_SYSTEM_CERTS="{{ (uv_system_certs | default(true) | bool) | ternary('true', 'false') }}"
+          export UV_NATIVE_TLS="{{ (uv_native_tls | default(true) | bool) | ternary('true', 'false') }}"
+          export UV_HTTP_RETRIES="{{ uv_http_retries | default(5) | int }}"
+          export PIP_INDEX_URL="{{ uv_index_url }}"
+          export NPM_CONFIG_REGISTRY="{{ npm_registry_url }}"
+          export NVM_NODEJS_ORG_MIRROR="{{ node_dist_mirror_url }}"
+
+    - name: Apply npm registry for current login user
+      ansible.builtin.shell: |
+        set -Eeuo pipefail
+        export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
+        [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
+        if command -v npm >/dev/null 2>&1; then
+          npm config set registry {{ npm_registry_url | quote }}
+          npm config set fund false
+          npm config set audit false
+        else
+          echo "npm_not_found_skip"
+        fi
+      args:
+        executable: /bin/bash
+      changed_when: false

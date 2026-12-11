@@ -1,0 +1,7 @@
+projects:
+  - name: demo-api
+    local_path: "{{ golurk_workspace_root }}/.."
+    remote_path: "{{ coderoot_dir }}/demo-api"
+    excludes:
+      - deploy
+    install_commands: []

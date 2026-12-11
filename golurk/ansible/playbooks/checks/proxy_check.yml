@@ -1,0 +1,55 @@
+---
+- name: Check remote proxy forwarding
+  hosts: "{{ target_group | default('target_servers') }}"
+  gather_facts: false
+  environment:
+    GOLURK_STATE_ROOT: "{{ golurk_state_root | default('/var/lib/golurk/flow') }}"
+  serial: "{{ play_serial | default(1) }}"
+
+  tasks:
+    - name: Verify proxy TCP port and HTTP proxy request from target
+      ansible.builtin.shell: |
+        set -Eeuo pipefail
+
+        proxy={{ proxy_check_proxy_url | default(bootstrap_proxy_url | default('')) | quote }}
+        check_url={{ proxy_check_url | default('https://astral.sh/uv/install.sh') | quote }}
+
+        if [ -z "$proxy" ]; then
+          echo "proxy_disabled: set bootstrap_proxy_url or proxy_check_proxy_url first"
+          exit 2
+        fi
+
+        proxy_no_scheme="${proxy#*://}"
+        proxy_hostport="${proxy_no_scheme%%/*}"
+        proxy_host="${proxy_hostport%:*}"
+        proxy_port="${proxy_hostport##*:}"
+        if [ "$proxy_host" = "$proxy_hostport" ]; then
+          proxy_port=80
+        fi
+
+        echo "proxy=$proxy"
+        echo "check_url=$check_url"
+        echo "checking_tcp=${proxy_host}:${proxy_port}"
+
+        timeout 5 bash -lc "</dev/tcp/${proxy_host}/${proxy_port}"
+        echo "tcp_ok=${proxy_host}:${proxy_port}"
+
+        if command -v curl >/dev/null 2>&1; then
+          echo "curl_proxy_check=begin"
+          curl -fsSIL \
+            --proxy "$proxy" \
+            --connect-timeout 8 \
+            --max-time 30 \
+            "$check_url" | sed -n '1,12p'
+          echo "curl_proxy_check=ok"
+        elif command -v wget >/dev/null 2>&1; then
+          echo "wget_proxy_check=begin"
+          http_proxy="$proxy" https_proxy="$proxy" \
+            wget -S --spider -T 30 "$check_url" 2>&1 | sed -n '1,24p'
+          echo "wget_proxy_check=ok"
+        else
+          echo "tcp_ok_but_curl_wget_missing: proxy port is reachable, but HTTP proxy request was not verified"
+        fi
+      args:
+        executable: /bin/bash
+      changed_when: false

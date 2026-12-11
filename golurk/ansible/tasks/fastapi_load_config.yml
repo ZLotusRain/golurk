@@ -1,0 +1,34 @@
+---
+- name: Resolve FastAPI deployment environment
+  ansible.builtin.set_fact:
+    fastapi_effective_environment: >-
+      {{ deployment_environment | default(deploy_env | default('')) | string }}
+
+- name: Validate FastAPI environment configuration
+  ansible.builtin.assert:
+    that:
+      - fastapi_effective_environment | length > 0
+      - fastapi_effective_environment in golurk_environments
+    fail_msg: >-
+      No FastAPI environment config is registered for
+      {{ fastapi_effective_environment | default('unknown') }}.
+
+- name: Load FastAPI environment overrides
+  ansible.builtin.include_vars:
+    file: "{{ fastapi_config_root }}/environments/{{ fastapi_effective_environment }}.yml"
+
+- name: Load FastAPI application definitions
+  ansible.builtin.include_vars:
+    dir: "{{ fastapi_config_root }}/{{ fastapi_app_vars_dir }}"
+    extensions:
+      - yml
+      - yaml
+
+- name: Validate FastAPI environment overrides
+  ansible.builtin.assert:
+    that:
+      - fastapi_app_overrides | type_debug == 'dict'
+      - fastapi_app_overrides.keys() | difference(fastapi_apps | map(attribute='name') | list) | length == 0
+    fail_msg: >-
+      FastAPI overrides for {{ fastapi_effective_environment }} must reference
+      applications registered in fastapi.yml.

@@ -1,0 +1,129 @@
+# Managed by Ansible. Do not edit manually.
+
+{% for upstream in site.upstreams %}
+{% if upstream.name in site.enabled_upstreams %}
+upstream {{ upstream.name }} {
+{% if upstream.least_conn | default(nginx_default_upstream_least_conn) | bool %}
+    least_conn;
+{% endif %}
+{% set upstream_port = upstream.port | default(nginx_default_upstream_port) %}
+{% set upstream_max_fails = upstream.max_fails | default(nginx_default_upstream_max_fails) %}
+{% set upstream_fail_timeout = upstream.fail_timeout | default(nginx_default_upstream_fail_timeout) %}
+{% set explicit_servers = upstream.servers | default([]) %}
+{% if explicit_servers | length > 0 %}
+{% for backend in explicit_servers %}
+{% if backend is string %}
+    server {{ backend }};
+{% else %}
+{% set backend_max_fails = backend.max_fails | default(upstream_max_fails) %}
+{% set backend_fail_timeout = backend.fail_timeout | default(upstream_fail_timeout) %}
+{% if backend.address is defined %}
+    server {{ backend.address }}{% if backend.weight is defined %} weight={{ backend.weight }}{% endif %}{% if backend_max_fails is defined %} max_fails={{ backend_max_fails }}{% endif %}{% if backend_fail_timeout is defined %} fail_timeout={{ backend_fail_timeout }}{% endif %}{% if backend.backup | default(false) | bool %} backup{% endif %}{% if backend.down | default(false) | bool %} down{% endif %};
+{% else %}
+    server {{ backend.host }}:{{ backend.port | default(upstream_port) }}{% if backend.weight is defined %} weight={{ backend.weight }}{% endif %}{% if backend_max_fails is defined %} max_fails={{ backend_max_fails }}{% endif %}{% if backend_fail_timeout is defined %} fail_timeout={{ backend_fail_timeout }}{% endif %}{% if backend.backup | default(false) | bool %} backup{% endif %}{% if backend.down | default(false) | bool %} down{% endif %};
+{% endif %}
+{% endif %}
+{% endfor %}
+{% else %}
+{% set group_name = upstream.group | default(nginx_default_upstream_group) %}
+{% for backend_host in groups[group_name] | default([]) %}
+{% if hostvars[backend_host].deployment_environment | default('') == deployment_environment %}
+    server {{ hostvars[backend_host].private_ip }}:{{ hostvars[backend_host].nginx_node_port | default(upstream_port) }} max_fails={{ hostvars[backend_host].nginx_upstream_max_fails | default(upstream_max_fails) }} fail_timeout={{ hostvars[backend_host].nginx_upstream_fail_timeout | default(upstream_fail_timeout) }};
+{% endif %}
+{% endfor %}
+{% endif %}
+{% if upstream.keepalive | default(nginx_default_upstream_keepalive) | int > 0 %}
+    keepalive {{ upstream.keepalive | default(nginx_default_upstream_keepalive) | int }};
+{% endif %}
+}
+
+{% endif %}
+{% endfor %}
+server {
+{% set site_listen = site.listen | default(nginx_default_listen) %}
+{% if site_listen is string %}
+    listen {{ site_listen }};
+{% else %}
+{% for listen in site_listen %}
+    listen {{ listen }};
+{% endfor %}
+{% endif %}
+{% set site_server_name = site.server_name | default(nginx_default_server_name) %}
+{% if site_server_name is string %}
+    server_name {{ site_server_name }};
+{% else %}
+    server_name {{ site_server_name | join(' ') }};
+{% endif %}
+
+    access_log {{ site.access_log | default(nginx_default_access_log) }};
+    error_log {{ site.error_log | default(nginx_default_error_log) }};
+    client_max_body_size {{ site.client_max_body_size | default(nginx_default_client_max_body_size) }};
+    client_body_buffer_size {{ site.client_body_buffer_size | default(nginx_default_client_body_buffer_size) }};
+
+{% for line in site.extra_server_config | default([]) %}
+    {{ line }}
+{% endfor %}
+
+{% set health_location = site.health_location | default(nginx_default_health_location) %}
+{% if health_location | default('') | length > 0 %}
+    location = {{ health_location }} {
+        add_header Content-Type text/plain;
+        return 200 "ok\n";
+    }
+
+{% endif %}
+{% for location in site.locations %}
+{% set matched_upstreams = site.upstreams | selectattr('name', 'equalto', location.upstream) | list %}
+{% if matched_upstreams | length > 0 and matched_upstreams[0].name in site.enabled_upstreams %}
+{% if location.redirect_trailing_slash | default(false) | bool %}
+    location = {{ location.path | regex_replace('/$', '') }} {
+        return 308 {{ location.path }}$is_args$args;
+    }
+
+{% endif %}
+{% if location.scheme is defined %}
+{% set upstream_scheme = location.scheme %}
+{% elif matched_upstreams | length > 0 and matched_upstreams[0].scheme is defined %}
+{% set upstream_scheme = matched_upstreams[0].scheme %}
+{% else %}
+{% set upstream_scheme = nginx_default_upstream_scheme %}
+{% endif %}
+    location {{ location.path }} {
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Forwarded-Port $server_port;
+{% if location.websocket | default(nginx_default_websocket) | bool %}
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+{% elif location.proxy_connection_header | default(nginx_default_proxy_connection_header) | length > 0 %}
+        proxy_set_header Connection "{{ location.proxy_connection_header | default(nginx_default_proxy_connection_header) }}";
+{% else %}
+        proxy_set_header Connection "";
+{% endif %}
+        proxy_connect_timeout {{ location.proxy_connect_timeout | default(nginx_default_proxy_connect_timeout) }};
+        proxy_send_timeout {{ location.proxy_send_timeout | default(nginx_default_proxy_send_timeout) }};
+        proxy_read_timeout {{ location.proxy_read_timeout | default(nginx_default_proxy_read_timeout) }};
+{% if location.proxy_next_upstream | default(nginx_default_proxy_next_upstream) | length > 0 %}
+        proxy_next_upstream {{ location.proxy_next_upstream | default(nginx_default_proxy_next_upstream) }};
+{% endif %}
+{% if location.proxy_next_upstream_tries | default(nginx_default_proxy_next_upstream_tries) | int > 0 %}
+        proxy_next_upstream_tries {{ location.proxy_next_upstream_tries | default(nginx_default_proxy_next_upstream_tries) | int }};
+{% endif %}
+        proxy_buffering {{ (location.proxy_buffering | default(nginx_default_proxy_buffering) | bool) | ternary('on', 'off') }};
+        proxy_request_buffering {{ (location.proxy_request_buffering | default(nginx_default_proxy_request_buffering) | bool) | ternary('on', 'off') }};
+{% for line in site.extra_location_config | default([]) %}
+        {{ line }}
+{% endfor %}
+{% for line in location.extra_config | default([]) %}
+        {{ line }}
+{% endfor %}
+        proxy_pass {{ upstream_scheme }}://{{ location.upstream }}{% if location.proxy_pass_uri is defined %}{{ location.proxy_pass_uri }}{% endif %};
+    }
+
+{% endif %}
+{% endfor %}
+}

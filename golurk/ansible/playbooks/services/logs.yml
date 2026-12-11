@@ -1,0 +1,33 @@
+---
+- name: Read systemd service logs
+  hosts: "{{ target_group | default('target_servers') }}"
+  gather_facts: false
+  environment:
+    GOLURK_STATE_ROOT: "{{ golurk_state_root | default('/var/lib/golurk/flow') }}"
+  serial: "{{ play_serial | default(1) }}"
+  become: "{{ service_become | default(false) | bool }}"
+
+  tasks:
+    - name: Build service name filter
+      ansible.builtin.set_fact:
+        service_name_filter: "{{ (service_names | default('') | string).split(',') | map('trim') | reject('equalto', '') | list }}"
+
+    - name: Validate service definitions are provided
+      ansible.builtin.assert:
+        that:
+          - services is defined
+          - services | length > 0
+        fail_msg: "No services configured. Pass local config with: -e @../configs/services.yml"
+
+    - name: Read recent journal logs
+      ansible.builtin.shell: |
+        journalctl -u {{ (item.name ~ '.service') | quote }} -n {{ service_log_lines | default(100) | int }} --no-pager || true
+      args:
+        executable: /bin/bash
+      changed_when: false
+      loop: "{{ services }}"
+      loop_control:
+        label: "{{ item.name }}"
+      when:
+        - service_name_filter | length == 0 or item.name in service_name_filter
+        - service_project | default('') | length == 0 or item.project | default('') == service_project

@@ -1,0 +1,13 @@
+---
+- name: Check SSH connectivity only
+  hosts: "{{ target_group | default('target_servers') }}"
+  gather_facts: false
+  environment:
+    GOLURK_STATE_ROOT: "{{ golurk_state_root | default('/var/lib/golurk/flow') }}"
+  serial: "{{ play_serial | default(1) }}"
+
+  tasks:
+    - name: Run a minimal remote command
+      ansible.builtin.raw: |
+        echo "ssh_ok host=$(hostname) user=$(id -un) date=$(date -Is 2>/dev/null || date)"
+      changed_when: false

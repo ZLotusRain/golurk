@@ -1,0 +1,19 @@
+---
+- name: Refuse legacy mutation of registered Flow resources
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/python3
+      - -c
+      - |
+        import types
+        _resource_api = types.ModuleType('golurk_resources')
+        exec({{ lookup('file', golurk_root ~ '/scripts/golurk_flow/resources.py') | to_json }}, _resource_api.__dict__)
+        exec({{ lookup('file', golurk_root ~ '/scripts/golurk_flow/legacy_guard.py') | to_json }})
+    stdin: "{{ {'operation': 'resource_mutation', 'targets': legacy_resource_targets} | to_json }}"
+  changed_when: false
+  check_mode: false
+  environment:
+    GOLURK_STATE_ROOT: "{{ golurk_state_root | default('/var/lib/golurk/flow') }}"
+  no_log: true
+  timeout: 30
+  tags: [always]

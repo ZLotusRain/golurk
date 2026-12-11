@@ -1,0 +1,255 @@
+---
+# Generic Golurk framework defaults.
+# Override business paths, mirrors, and service settings in your workspace's
+# environments/common.yml or environments/<env>.yml.
+
+golurk_root: "{{ lookup('env', 'GOLURK_ROOT') | default(playbook_dir + '/..', true) }}"
+golurk_workspace_root: "{{ lookup('env', 'GOLURK_WORKSPACE') | default(inventory_dir, true) }}"
+golurk_config_root: "{{ lookup('env', 'GOLURK_CONFIG_ROOT') | default(golurk_workspace_root, true) }}"
+golurk_state_root: "{{ lookup('env', 'GOLURK_STATE_ROOT') | default('/var/lib/golurk/flow', true) }}"
+
+# Generic runtime paths (override per workspace/environment)
+base_dir: "/opt/golurk"
+coderoot_dir: "{{ base_dir }}/apps"
+venv_dir: "{{ base_dir }}/venv"
+env_profile_file: ".golurk_env"
+
+# Inventory group defaults
+target_group: "target_servers"
+node_target_group: "node_servers"
+nginx_target_group: "nginx_servers"
+play_serial: 1
+
+# Bootstrap defaults
+bootstrap_script_local: "{{ golurk_root }}/scripts/bootstrap.sh"
+bootstrap_remote_path: "/tmp/golurk-bootstrap-ansible.sh"
+bootstrap_marker_path: "{{ base_dir }}/.golurk_bootstrap_done"
+bootstrap_force: false
+bootstrap_args: ""
+bootstrap_proxy_url: ""
+bootstrap_hide_sensitive_logs: true
+bootstrap_remote_log_path: "/tmp/golurk-bootstrap-ansible.log"
+bootstrap_failure_log_lines: 80
+bootstrap_async_timeout: 0
+bootstrap_async_poll: 15
+
+# Proxy & mirror check defaults
+proxy_check_proxy_url: "{{ bootstrap_proxy_url }}"
+proxy_check_url: "https://astral.sh/uv/install.sh"
+uv_index_url: "https://pypi.org/simple"
+uv_system_certs: true
+uv_native_tls: true
+uv_http_retries: 5
+npm_registry_url: "https://registry.npmjs.org"
+node_dist_mirror_url: "https://nodejs.org/dist"
+
+# Project deployment defaults
+deploy_strategy: "archive"
+deploy_project_names: ""
+deploy_become: "{{ (ansible_user | default(ansible_ssh_user | default(''))) not in ['', 'root'] }}"
+deploy_fix_ownership: false
+deploy_fix_venv_ownership: "{{ deploy_become | default(false) }}"
+deploy_clean: false
+deploy_remove_remote_archive: true
+deploy_install_policy: "always"
+deploy_install_marker_name: ".ansible_install_done"
+deploy_install_async_timeout: 0
+deploy_install_async_poll: 15
+deploy_proxy_fallback_direct: true
+deploy_proxy_check_url: "{{ uv_index_url }}"
+deploy_proxy_connect_timeout: 8
+deploy_proxy_check_timeout: 30
+deploy_extra_env: {}
+projects: []
+
+deploy_common_excludes:
+  - ".git"
+  - ".svn"
+  - ".hg"
+  - ".DS_Store"
+  - "__pycache__"
+  - "*.pyc"
+  - "*.pyo"
+  - ".pytest_cache"
+  - ".mypy_cache"
+  - ".ruff_cache"
+  - ".coverage"
+  - "coverage"
+  - ".venv"
+  - "venv"
+  - "node_modules"
+  - "dist"
+  - "build"
+  - "tmp"
+  - "temp"
+  - "logs"
+  - "*.log"
+  - ".env"
+  - ".env.*"
+  - ".ansible_install_done"
+  - "deploy"
+  - "golurk.yml"
+  - ".golurk"
+
+# FastAPI service management defaults
+fastapi_backend: "systemd"
+fastapi_become: false
+fastapi_systemd_unit_dir: "/etc/systemd/system"
+fastapi_systemd_restart: "always"
+fastapi_systemd_restart_sec: 3
+fastapi_systemd_kill_signal: "TERM"
+fastapi_systemd_timeout_stop_sec: 30
+fastapi_secret_env_dir: "/etc/golurk-fastapi"
+fastapi_runtime_dir: "{{ base_dir }}/.golurk_fastapi"
+fastapi_pid_dir: "{{ fastapi_runtime_dir }}/pids"
+fastapi_log_dir: "{{ base_dir }}/logs/fastapi"
+fastapi_python: "{{ venv_dir }}/bin/python"
+fastapi_host: "0.0.0.0"
+fastapi_port: 8000
+fastapi_workers: 1
+fastapi_load_profile: true
+fastapi_start_timeout: 8
+fastapi_stop_timeout: 20
+fastapi_stop_signal: "TERM"
+fastapi_action: "status"
+fastapi_app_names: ""
+fastapi_project: ""
+fastapi_log_lines: 100
+fastapi_apps: []
+
+# Generic systemd service defaults
+service_become: false
+service_action: "status"
+service_names: ""
+service_project: ""
+service_log_lines: 100
+
+# PM2 Node service defaults
+pm2_user: "root"
+pm2_home: "/root"
+pm2_install_global: true
+pm2_version: "latest"
+pm2_startup: true
+pm2_save: true
+pm2_action: "status"
+pm2_app_names: ""
+pm2_log_lines: 100
+pm2_env: {}
+pm2_env_exports: |
+  export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+  export NPM_CONFIG_REGISTRY="{{ npm_registry_url }}"
+  export NVM_NODEJS_ORG_MIRROR="{{ node_dist_mirror_url }}"
+  {% if bootstrap_proxy_url | default('') | length > 0 %}
+  export http_proxy={{ bootstrap_proxy_url | quote }}
+  export https_proxy={{ bootstrap_proxy_url | quote }}
+  export HTTP_PROXY="$http_proxy"
+  export HTTPS_PROXY="$https_proxy"
+  {% endif %}
+  export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
+  [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
+  [ -f "$HOME/{{ env_profile_file }}" ] && . "$HOME/{{ env_profile_file }}"
+  {% for key, value in (pm2_env | default({}) | dictsort) %}
+  export {{ key }}={{ value | quote }}
+  {% endfor %}
+
+pm2_logrotate_enabled: true
+pm2_logrotate_max_size: "100M"
+pm2_logrotate_retain: 5
+pm2_logrotate_compress: true
+pm2_logrotate_date_format: "YYYY-MM-DD_HH-mm-ss"
+pm2_logrotate_worker_interval: 30
+pm2_daemon_logrotate_enabled: true
+pm2_daemon_logrotate_file: "/etc/logrotate.d/pm2"
+pm2_daemon_logrotate_size: "100M"
+pm2_daemon_logrotate_retain: 5
+
+# Nginx reverse-proxy defaults
+nginx_become: true
+nginx_package_name: "nginx"
+nginx_service_name: "nginx"
+nginx_remove_default_site: true
+nginx_force_reload: false
+nginx_force_restart: false
+nginx_site_names: ""
+nginx_sites: []
+
+nginx_manage_logrotate: true
+nginx_logrotate_file: "/etc/logrotate.d/nginx"
+nginx_logrotate_access_max_size: "200M"
+nginx_logrotate_access_rotate: 5
+nginx_logrotate_error_max_size: "50M"
+nginx_logrotate_error_rotate: 10
+nginx_logrotate_compress: true
+nginx_logrotate_delaycompress: true
+nginx_logrotate_create: true
+nginx_logrotate_create_mode: "0640"
+nginx_logrotate_create_owner: "www-data"
+nginx_logrotate_create_group: "adm"
+
+nginx_default_listen:
+  - "80 backlog=65535"
+nginx_default_server_name: "_"
+nginx_default_client_max_body_size: "20m"
+nginx_default_client_body_buffer_size: "16m"
+nginx_default_access_log: "/var/log/nginx/access.log"
+nginx_default_error_log: "/var/log/nginx/error.log"
+nginx_default_health_location: "/nginx-health"
+
+nginx_default_upstream_group: "node_servers"
+nginx_default_upstream_port: 8000
+nginx_default_upstream_scheme: "http"
+nginx_default_upstream_least_conn: true
+nginx_default_upstream_keepalive: 512
+nginx_default_upstream_max_fails: 2
+nginx_default_upstream_fail_timeout: "10s"
+nginx_allow_explicit_servers: false
+nginx_validate_upstreams: true
+nginx_upstream_check_connect_timeout: 2
+nginx_upstream_check_timeout: 5
+
+nginx_default_websocket: false
+nginx_default_proxy_connection_header: ""
+nginx_default_proxy_connect_timeout: "5s"
+nginx_default_proxy_send_timeout: "60s"
+nginx_default_proxy_read_timeout: "60s"
+nginx_default_proxy_next_upstream: "error timeout http_502 http_503 http_504 non_idempotent"
+nginx_default_proxy_next_upstream_tries: 3
+nginx_default_proxy_buffering: true
+nginx_default_proxy_request_buffering: true
+
+nginx_manage_global_config: true
+nginx_worker_processes: "auto"
+nginx_worker_connections: 65536
+nginx_worker_rlimit_nofile: 200000
+nginx_event_use: "epoll"
+nginx_multi_accept: false
+nginx_accept_mutex: false
+nginx_server_tokens: false
+nginx_sendfile: true
+nginx_tcp_nopush: true
+nginx_tcp_nodelay: true
+nginx_keepalive_timeout: "30s"
+nginx_keepalive_requests: 10000
+nginx_reset_timedout_connection: true
+nginx_client_header_timeout: "10s"
+nginx_client_body_timeout: "10s"
+nginx_send_timeout: "30s"
+nginx_types_hash_max_size: 2048
+nginx_gzip: true
+nginx_extra_http_config: []
+
+nginx_manage_systemd_override: true
+nginx_systemd_override_dir: "/etc/systemd/system/{{ nginx_service_name }}.service.d"
+nginx_systemd_override_file: "{{ nginx_systemd_override_dir }}/golurk-limits.conf"
+nginx_limit_nofile: 200000
+
+nginx_manage_sysctl: true
+nginx_sysctl_file: "/etc/sysctl.d/99-golurk-nginx.conf"
+nginx_sysctl_settings:
+  fs.file-max: 2097152
+  net.core.somaxconn: 65535
+  net.core.netdev_max_backlog: 250000
+  net.ipv4.tcp_max_syn_backlog: 65535
+  net.ipv4.ip_local_port_range: "1024 65535"
+  net.ipv4.tcp_fin_timeout: 15
+  net.ipv4.tcp_tw_reuse: 1

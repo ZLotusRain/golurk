@@ -1,0 +1,100 @@
+---
+- name: Check package mirror environment
+  hosts: "{{ target_group | default('target_servers') }}"
+  gather_facts: false
+  environment:
+    GOLURK_STATE_ROOT: "{{ golurk_state_root | default('/var/lib/golurk/flow') }}"
+  serial: "{{ play_serial | default(1) }}"
+
+  tasks:
+    - name: Print package mirror configuration
+      ansible.builtin.shell: |
+        set -Eeuo pipefail
+        [ -f "$HOME/{{ env_profile_file | default('.golurk_env') }}" ] && . "$HOME/{{ env_profile_file | default('.golurk_env') }}"
+
+        echo "host=$(hostname)"
+        echo "user=$(id -un)"
+        echo "env_profile=$HOME/{{ env_profile_file | default('.golurk_env') }}"
+        echo "UV_DEFAULT_INDEX=${UV_DEFAULT_INDEX:-}"
+        echo "UV_INDEX_URL=${UV_INDEX_URL:-}"
+        echo "UV_SYSTEM_CERTS=${UV_SYSTEM_CERTS:-}"
+        echo "UV_NATIVE_TLS=${UV_NATIVE_TLS:-}"
+        echo "UV_HTTP_RETRIES=${UV_HTTP_RETRIES:-}"
+        echo "PIP_INDEX_URL=${PIP_INDEX_URL:-}"
+
+        uv_global_config=/etc/uv/uv.toml
+        pip_global_config=/etc/pip.conf
+        expected_python_index={{ uv_index_url | quote }}
+
+        if [ -r "$uv_global_config" ]; then
+          echo "uv_global_config=$uv_global_config"
+          if grep -Fqx "url = \"$expected_python_index\"" "$uv_global_config" \
+            && grep -Fqx 'default = true' "$uv_global_config"; then
+            echo "uv_global_index=$expected_python_index"
+          elif grep -Fqx "index-url = \"$expected_python_index\"" "$uv_global_config"; then
+            echo "uv_global_index=$expected_python_index"
+          else
+            echo "uv_global_index=missing_or_different"
+          fi
+        else
+          echo "uv_global_config=missing"
+          echo "uv_global_index=missing"
+        fi
+
+        if [ -r "$pip_global_config" ]; then
+          echo "pip_global_config=$pip_global_config"
+          if awk -F= -v expected="$expected_python_index" '
+            function trim(value) {
+              sub(/^[[:space:]]+/, "", value)
+              sub(/[[:space:]]+$/, "", value)
+              return value
+            }
+            /^[[:space:]]*\[/ {
+              section = tolower($0)
+              gsub(/[[:space:]]/, "", section)
+            }
+            section == "[global]" && trim($1) == "index-url" && trim($2) == expected {
+              found = 1
+            }
+            END { exit(found ? 0 : 1) }
+          ' "$pip_global_config"; then
+            echo "pip_global_index=$expected_python_index"
+          else
+            echo "pip_global_index=missing_or_different"
+          fi
+        else
+          echo "pip_global_config=missing"
+          echo "pip_global_index=missing"
+        fi
+
+        echo "NPM_CONFIG_REGISTRY=${NPM_CONFIG_REGISTRY:-}"
+        echo "NVM_NODEJS_ORG_MIRROR=${NVM_NODEJS_ORG_MIRROR:-}"
+
+        if command -v uv >/dev/null 2>&1; then
+          echo "uv=$(command -v uv) $(uv --version)"
+        else
+          echo "uv=not_found"
+        fi
+
+        export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
+        [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
+        if command -v npm >/dev/null 2>&1; then
+          echo "npm=$(command -v npm) registry=$(npm config get registry)"
+        else
+          echo "npm=not_found"
+        fi
+
+        if [ -r /etc/apt/sources.list ]; then
+          echo "apt_sources_list_sample=$(grep -E '^[[:space:]]*deb ' /etc/apt/sources.list 2>/dev/null | head -3 | tr '\n' ';' || true)"
+        fi
+        if [ -d /etc/apt/sources.list.d ]; then
+          echo "apt_sources_d_sample=$(grep -R -E '^[[:space:]]*(deb |URIs:)' /etc/apt/sources.list.d 2>/dev/null | head -5 | tr '\n' ';' || true)"
+        fi
+      args:
+        executable: /bin/bash
+      register: sources_check_result
+      changed_when: false
+
+    - name: Show package mirror configuration
+      ansible.builtin.debug:
+        msg: "{{ sources_check_result.stdout_lines }}"

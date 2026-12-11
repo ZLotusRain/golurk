@@ -1,0 +1,164 @@
+---
+- name: Request authorization for the project sync stage
+  ansible.builtin.include_tasks: deployment_flow_command.yml
+  vars:
+    deployment_command: stage-begin
+    deployment_command_arguments:
+      stage_id: "project.{{ deployment_project.name }}.sync"
+
+- name: Keep the sync authorization stable across command responses
+  ansible.builtin.set_fact:
+    deployment_sync_authorized: "{{ deployment_response.stage_status == 'ready' }}"
+
+- name: Synchronize only an authorized missing immutable release
+  when: deployment_sync_authorized | bool
+  block:
+    - name: Identify the source validation boundary
+      ansible.builtin.set_fact:
+        deployment_sync_step: source_validation
+
+    - name: Require the controller-frozen source artifact
+      ansible.builtin.assert:
+        that:
+          - deployment_frozen_archives is mapping
+          - deployment_project.archive_sha256 in deployment_frozen_archives
+        fail_msg: 'The reviewed project archive was not frozen by the controller.'
+
+    - name: Require frozen separate private configuration materials
+      ansible.builtin.assert:
+        that:
+          - deployment_frozen_configurations | default({}) is mapping
+          - item.sha256 in (deployment_frozen_configurations | default({}))
+        fail_msg: 'Private configuration was not frozen with this reviewed run.'
+      loop: "{{ deployment_project.configuration_files | default([]) }}"
+      no_log: true
+
+    - name: Verify frozen configuration bytes before transfer
+      ansible.builtin.stat:
+        path: "{{ deployment_frozen_configurations[item.sha256] }}"
+        follow: false
+        checksum_algorithm: sha256
+      delegate_to: localhost
+      become: false
+      vars:
+        ansible_become: false
+      loop: "{{ deployment_project.configuration_files | default([]) }}"
+      register: deployment_private_configuration_stats
+      no_log: true
+
+    - name: Refuse missing or changed frozen private configuration
+      ansible.builtin.assert:
+        that:
+          - item.stat.isreg | default(false)
+          - not (item.stat.islnk | default(false))
+          - item.stat.checksum | default('') == item.item.sha256
+        fail_msg: 'Private configuration changed after freezing.'
+      loop: "{{ deployment_private_configuration_stats.results | default([]) }}"
+      no_log: true
+
+    - name: Identify the archive synchronization boundary
+      ansible.builtin.set_fact:
+        deployment_sync_step: archive_sync
+
+    - name: Reuse the archive deployment task without legacy environment or install side effects
+      ansible.builtin.include_tasks:
+        file: deploy_project_archive.yml
+        apply:
+          timeout: "{{ deployment_sync_stage.timeout_seconds | int }}"
+      vars:
+        project:
+          name: "{{ deployment_project.name }}"
+          archive_path: "{{ deployment_frozen_archives[deployment_project.archive_sha256] }}"
+          archive_sha256: "{{ deployment_project.archive_sha256 }}"
+          remote_path: "{{ deployment_project.remote_path }}"
+          owner: root
+          group: root
+          install_async_timeout: 0
+          install_async_poll: 15
+          install_marker_path: "{{ deployment_project.remote_path }}/.ansible_install_done"
+          clean: false
+          install_policy: never
+          install_commands: []
+        deployment_archive_stage_proof:
+          plan: "{{ frozen_deployment }}"
+          node: "{{ inventory_hostname }}"
+          flow_run_id: "{{ deployment_run_id }}"
+          operation_id: "{{ deployment_operation_id }}"
+          stage_id: "project.{{ deployment_project.name }}.sync"
+        deploy_become: true
+        deploy_fix_ownership: false
+        deploy_fix_venv_ownership: false
+        deploy_remove_remote_archive: true
+
+    - name: Identify the private configuration directory boundary
+      ansible.builtin.set_fact:
+        deployment_sync_step: configuration_parent
+
+    - name: Create private configuration parents in this new release
+      ansible.builtin.file:
+        path: "{{ deployment_project.remote_path }}/{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+      loop: "{{ deployment_project.configuration_files | default([]) | map(attribute='path') | map('dirname') | reject('equalto', '') | reject('equalto', '.') | unique | sort | list }}"
+
+    - name: Identify the private configuration copy boundary
+      ansible.builtin.set_fact:
+        deployment_sync_step: configuration_copy
+
+    - name: Stage separately pinned configuration without overwriting existing files
+      ansible.builtin.copy:
+        src: "{{ deployment_frozen_configurations[item.sha256] }}"
+        dest: "{{ deployment_project.remote_path }}/{{ item.path }}"
+        owner: root
+        group: "{{ deployment_project.configuration_group | default(deployment_project.service_account.group | default('root')) }}"
+        mode: '0640'
+        force: false
+        follow: false
+      loop: "{{ deployment_project.configuration_files | default([]) }}"
+      no_log: true
+
+    - name: Identify the complete release verification boundary
+      ansible.builtin.set_fact:
+        deployment_sync_step: release_verification
+
+    - name: Confirm the complete release after archive synchronization
+      ansible.builtin.include_tasks: deployment_flow_command.yml
+      vars:
+        deployment_command: stage-finish
+        deployment_command_arguments:
+          stage_id: "project.{{ deployment_project.name }}.sync"
+          status: success
+          external_step: "{{ deployment_sync_step }}"
+          reason: archive_task_completed
+  rescue:
+    - name: Preserve an interrupted or failed sync receipt
+      ansible.builtin.include_tasks: deployment_flow_command.yml
+      vars:
+        deployment_command: stage-finish
+        deployment_command_allow_failure: true
+        deployment_command_arguments:
+          stage_id: "project.{{ deployment_project.name }}.sync"
+          status: "{{ 'failed' if ansible_failed_result.rc is defined else 'unknown' }}"
+          external_step: "{{ deployment_sync_step | default('unclassified') }}"
+          reason: archive_task_failed
+
+    - name: Stop dependent stages after unsuccessful sync
+      ansible.builtin.fail:
+        msg: 'Project synchronization did not complete successfully; no dependent installation or instance action was started.'
+
+- name: Apply or verify the named dependency action
+  ansible.builtin.include_tasks: deployment_flow_command.yml
+  vars:
+    deployment_command: dependencies
+    deployment_command_arguments:
+      project_name: "{{ deployment_project.name }}"
+    deployment_command_timeout: "{{ deployment_dependencies_stage.timeout_seconds | int + 15 }}"
+
+- name: Verify the deployed release and dependency evidence
+  ansible.builtin.include_tasks: deployment_flow_command.yml
+  vars:
+    deployment_command: verify
+    deployment_command_arguments:
+      project_name: "{{ deployment_project.name }}"

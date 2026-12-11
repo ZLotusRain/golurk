@@ -1,0 +1,134 @@
+---
+- name: Apply PM2 Node services
+  hosts: "{{ target_group | default('target_servers') }}"
+  gather_facts: false
+  environment:
+    GOLURK_STATE_ROOT: "{{ golurk_state_root | default('/var/lib/golurk/flow') }}"
+  serial: "{{ play_serial | default(1) }}"
+
+  tasks:
+    - name: Build PM2 app name filter
+      ansible.builtin.set_fact:
+        pm2_app_filter: "{{ (pm2_app_names | default('') | string).split(',') | map('trim') | reject('equalto', '') | list }}"
+
+    - name: Validate PM2 configuration
+      ansible.builtin.assert:
+        that:
+          - pm2_cwd is defined
+          - pm2_ecosystem is defined
+          - pm2_user | default('root') | length > 0
+          - pm2_home | default('/root') | length > 0
+        fail_msg: "PM2 config is missing. Pass local config with: -e @../configs/pm2.yml"
+
+    - name: Check PM2 project directory
+      ansible.builtin.stat:
+        path: "{{ pm2_cwd }}"
+      register: pm2_cwd_stat
+
+    - name: Check PM2 ecosystem file
+      ansible.builtin.stat:
+        path: "{{ pm2_ecosystem }}"
+      register: pm2_ecosystem_stat
+
+    - name: Fail when PM2 project files are missing
+      ansible.builtin.assert:
+        that:
+          - pm2_cwd_stat.stat.isdir | default(false)
+          - pm2_ecosystem_stat.stat.isreg | default(false)
+        fail_msg: "PM2 cwd or ecosystem file not found. Deploy node project before running playbooks/pm2/apply.yml."
+
+    - name: Install PM2 globally
+      ansible.builtin.shell: |
+        set -Eeuo pipefail
+        {{ pm2_env_exports }}
+        npm install -g pm2@{{ pm2_version | default('latest') | quote }}
+      args:
+        executable: /bin/bash
+      when: pm2_install_global | default(true) | bool
+
+    - name: Install pm2-logrotate module when missing
+      ansible.builtin.shell: |
+        set -Eeuo pipefail
+        {{ pm2_env_exports }}
+        if pm2 describe pm2-logrotate >/dev/null 2>&1; then
+          echo already_installed
+        else
+          pm2 install pm2-logrotate
+          echo installed
+        fi
+      args:
+        executable: /bin/bash
+      register: pm2_logrotate_install_result
+      changed_when: "'installed' in pm2_logrotate_install_result.stdout_lines"
+      when: pm2_logrotate_enabled | default(true) | bool
+
+    - name: Configure pm2-logrotate module
+      ansible.builtin.shell: |
+        set -Eeuo pipefail
+        {{ pm2_env_exports }}
+        pm2 set pm2-logrotate:max_size {{ pm2_logrotate_max_size | default('100M') | quote }}
+        pm2 set pm2-logrotate:retain {{ pm2_logrotate_retain | default(5) | int }}
+        pm2 set pm2-logrotate:compress {{ (pm2_logrotate_compress | default(true) | bool) | ternary('true', 'false') }}
+        pm2 set pm2-logrotate:dateFormat {{ pm2_logrotate_date_format | default('YYYY-MM-DD_HH-mm-ss') | quote }}
+        pm2 set pm2-logrotate:workerInterval {{ pm2_logrotate_worker_interval | default(30) | int }}
+      args:
+        executable: /bin/bash
+      when: pm2_logrotate_enabled | default(true) | bool
+
+    - name: Install system logrotate package for PM2 daemon log
+      ansible.builtin.package:
+        name: logrotate
+        state: present
+      become: "{{ (pm2_user | default('root')) != 'root' }}"
+      when: pm2_daemon_logrotate_enabled | default(true) | bool
+
+    - name: Configure rotation for PM2 daemon log
+      ansible.builtin.copy:
+        dest: "{{ pm2_daemon_logrotate_file | default('/etc/logrotate.d/pm2') }}"
+        mode: "0644"
+        content: |
+          {{ pm2_home | default('/root') }}/.pm2/pm2.log {
+              daily
+              size {{ pm2_daemon_logrotate_size | default('100M') }}
+              rotate {{ pm2_daemon_logrotate_retain | default(5) | int }}
+              compress
+              delaycompress
+              missingok
+              notifempty
+              copytruncate
+          }
+      become: "{{ (pm2_user | default('root')) != 'root' }}"
+      when: pm2_daemon_logrotate_enabled | default(true) | bool
+
+    - name: Start or reload PM2 apps from ecosystem
+      ansible.builtin.shell: |
+        set -Eeuo pipefail
+        {{ pm2_env_exports }}
+        cd {{ pm2_cwd | quote }}
+        {% if pm2_app_filter | length > 0 %}
+        {% for app in pm2_app_filter %}
+        pm2 startOrReload {{ pm2_ecosystem | quote }} --only {{ app | quote }} --update-env
+        {% endfor %}
+        {% else %}
+        pm2 startOrReload {{ pm2_ecosystem | quote }} --update-env
+        {% endif %}
+      args:
+        executable: /bin/bash
+
+    - name: Save PM2 process list
+      ansible.builtin.shell: |
+        set -Eeuo pipefail
+        {{ pm2_env_exports }}
+        pm2 save
+      args:
+        executable: /bin/bash
+      when: pm2_save | default(true) | bool
+
+    - name: Configure PM2 startup through systemd
+      ansible.builtin.shell: |
+        set -Eeuo pipefail
+        {{ pm2_env_exports }}
+        pm2 startup systemd -u {{ pm2_user | default('root') | quote }} --hp {{ pm2_home | default('/root') | quote }}
+      args:
+        executable: /bin/bash
+      when: pm2_startup | default(true) | bool

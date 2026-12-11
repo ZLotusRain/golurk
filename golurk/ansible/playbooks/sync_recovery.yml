@@ -1,0 +1,24 @@
+---
+- name: Inspect or terminate one unstarted deployment attempt
+  hosts: "{{ recovery_target }}"
+  gather_facts: false
+  environment:
+    GOLURK_STATE_ROOT: "{{ golurk_state_root | default('/var/lib/golurk/flow') }}"
+  tasks:
+    - name: Require the single frozen target
+      ansible.builtin.assert:
+        that: ansible_play_hosts_all == [recovery_target]
+    - name: Execute the bound host boundary without installing a runtime
+      ansible.builtin.command:
+        argv: [python3, -c, "{{ recovery_bootstrap }}"]
+        stdin: "{{ recovery_payload | to_json }}"
+      register: recovery_response
+      changed_when: recovery_payload.request.mode == 'execute'
+      no_log: true
+    - name: Save the private host response on the controller
+      ansible.builtin.copy:
+        content: "{{ recovery_response.stdout }}"
+        dest: "{{ recovery_result }}"
+        mode: '0600'
+      delegate_to: localhost
+      no_log: true

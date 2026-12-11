@@ -1,0 +1,36 @@
+# macOS / editor
+.DS_Store
+.AppleDouble
+.LSOverride
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Python / build / test
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+
+# Ansible / local workspace secrets & runtime artifacts
+*.retry
+.ansible/
+.local/
+*.local.yml
+*.local.yaml
+*.secrets.yml
+*.secrets.yaml
+*.pass
+*.log
+*.tar
+*.tar.gz
+*.tgz
+*.zip

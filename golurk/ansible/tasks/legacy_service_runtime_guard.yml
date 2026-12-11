@@ -1,0 +1,15 @@
+---
+- name: Verify effective systemd identity and regular destination before legacy service mutation
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/python3
+      - -c
+      - "{{ lookup('file', golurk_root ~ '/scripts/golurk_flow/legacy_guard.py') }}"
+    stdin: "{{ {'operation': 'service_identity', 'name': legacy_effective_service_name, 'unit_directory': legacy_unit_directory | default('/etc/systemd/system'), 'allow_missing': legacy_allow_missing_unit | default(false) | bool} | to_json }}"
+  changed_when: false
+  check_mode: false
+  environment:
+    GOLURK_STATE_ROOT: "{{ golurk_state_root | default('/var/lib/golurk/flow') }}"
+  no_log: true
+  # Includes SSH/module setup; the native systemctl query remains bounded to 15s.
+  timeout: 90

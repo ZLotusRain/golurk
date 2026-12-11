@@ -1,0 +1,9 @@
+defaults:
+  profile: default
+hosts:
+  prod-app-01:
+    ansible_host: 10.0.10.11
+    roles: [app_servers]
+  prod-gw-01:
+    ansible_host: 10.0.10.10
+    roles: [nginx_servers]

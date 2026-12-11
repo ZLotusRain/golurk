@@ -1,0 +1,23 @@
+apiVersion: golurk/workspace/v2
+name: example-service
+environments:
+  dev:
+    inventory: inventory/servers/dev.yml
+    vars: environments/dev.yml
+  prod:
+    inventory: inventory/servers/prod.yml
+    vars: environments/prod.yml
+defaults:
+  vars_file: environments/common.yml
+  profiles_file: inventory/profiles.yml
+  profiles_local_file: .local/profiles.local.yml
+  local_overrides_dir: .local
+  artifacts_dir: .local/runs
+catalogs:
+  projects: projects.yml
+  fastapi: apps/fastapi
+  nginx: apps/nginx
+  flows: flows
+roles:
+- app_servers
+- nginx_servers

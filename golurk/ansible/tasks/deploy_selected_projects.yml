@@ -1,0 +1,234 @@
+---
+- name: Build project name filter
+  ansible.builtin.set_fact:
+    deploy_project_filter: >-
+      {{ [] if (deploy_project_names | default('') | string | trim) in ['', 'all', '*']
+         else (deploy_project_names | string).split(',') | map('trim') | reject('equalto', '') | unique | list }}
+  tags: [always]
+
+- name: Validate project collection before reading definitions
+  ansible.builtin.assert:
+    that:
+      - projects is sequence
+      - projects is not string
+      - projects is not mapping
+      - projects | select('mapping') | list | length == projects | length
+      - projects | map(attribute='name') | unique | length == projects | length
+      - deploy_strategy | default('archive') == 'archive'
+    fail_msg: 'Projects must be a list with unique names and archive deployment strategy.'
+  no_log: true
+
+- name: Preflight every selected project before remote preparation
+  ansible.builtin.include_tasks:
+    file: "{{ deploy_tasks_dir }}/deployment_flow_validate_project.yml"
+  loop: "{{ projects }}"
+  loop_control:
+    loop_var: project
+    label: "{{ project.name | default('invalid') }}"
+  when: deploy_project_filter | length == 0 or project.name | default('') in deploy_project_filter
+  no_log: true
+
+- name: Validate selected projects exist
+  ansible.builtin.assert:
+    that:
+      - deploy_project_filter | difference(projects | map(attribute='name') | list) | length == 0
+    fail_msg: >-
+      deploy_project_names contains unknown project(s):
+      {{ deploy_project_filter | difference(projects | map(attribute='name') | list) | join(', ') }}
+
+- name: Check local project sources
+  ansible.builtin.stat:
+    path: "{{ item.archive_path | default(item.local_path | default(item.git_repo_path)) }}"
+    follow: true
+    get_checksum: "{{ item.archive_sha256 is defined }}"
+    checksum_algorithm: sha256
+  delegate_to: localhost
+  register: local_project_stats
+  no_log: true
+  loop: "{{ projects }}"
+  loop_control:
+    label: "{{ item.name }}"
+  when:
+    - deploy_project_filter | length == 0 or item.name in deploy_project_filter
+    - item.archive_url is not defined
+
+- name: Fail if local project source is missing
+  ansible.builtin.assert:
+    that:
+      - item.stat.exists
+      - (item.stat.isdir | default(false)) or (item.stat.isreg | default(false))
+      - item.item.archive_path is not defined or item.stat.isreg | default(false)
+      - item.item.git_repo_path is not defined or item.stat.isdir | default(false)
+      - item.item.archive_sha256 is not defined or item.stat.checksum | default('') == item.item.archive_sha256
+    fail_msg: >-
+      Local project source must be an existing directory or archive file/repository:
+      {{ item.item.archive_path | default(item.item.local_path | default(item.item.git_repo_path)) }}
+  loop: "{{ local_project_stats.results }}"
+  loop_control:
+    label: "{{ item.item.name }}"
+  when: not (item.skipped | default(false))
+  no_log: true
+
+- name: Resolve every selected git source before any remote mutation
+  ansible.builtin.command:
+    argv:
+      - git
+      - -C
+      - "{{ project.git_repo_path }}"
+      - rev-parse
+      - --verify
+      - "{{ project.git_ref | default('HEAD') }}^{commit}"
+  delegate_to: localhost
+  changed_when: false
+  check_mode: false
+  loop: "{{ projects }}"
+  loop_control:
+    loop_var: project
+    label: "{{ project.name }}"
+  when:
+    - deploy_project_filter | length == 0 or project.name in deploy_project_filter
+    - project.git_repo_path is defined
+  no_log: true
+
+- name: Resolve whether any selected project permits dependency installation
+  ansible.builtin.set_fact:
+    deploy_has_install_stage: false
+
+- name: Include effective per-project policy in host preparation
+  ansible.builtin.set_fact:
+    deploy_has_install_stage: true
+  loop: "{{ projects }}"
+  loop_control:
+    loop_var: project
+    label: "{{ project.name }}"
+  when:
+    - deploy_project_filter | length == 0 or project.name in deploy_project_filter
+    - project.install_commands | default([]) | length > 0
+    - >-
+      (project.install_policy | default(
+        (project.install_on_first_deploy_only | default(false) | bool) |
+        ternary('first_deploy', deploy_install_policy | default('always')))) != 'never'
+  no_log: true
+
+- name: Initialize deployment proxy selection
+  ansible.builtin.set_fact:
+    deploy_proxy_url_effective: "{{ bootstrap_proxy_url | default('') | string }}"
+    deploy_proxy_connection_mode: "{{ 'proxy' if (bootstrap_proxy_url | default('') | string | length > 0) else 'disabled' }}"
+  no_log: true
+
+- name: Probe configured deployment proxy and direct package index fallback
+  ansible.builtin.raw: |
+    set -eu
+    proxy={{ bootstrap_proxy_url | quote }}
+    check_url={{ deploy_proxy_check_url | default(uv_index_url ~ '/wheel/') | quote }}
+    connect_timeout={{ deploy_proxy_connect_timeout | default(8) | int }}
+    request_timeout={{ deploy_proxy_check_timeout | default(30) | int }}
+
+    if command -v curl >/dev/null 2>&1; then
+      if curl -fsSIL --proxy "$proxy" --connect-timeout "$connect_timeout" --max-time "$request_timeout" "$check_url" >/dev/null; then
+        printf '%s\n' proxy
+      elif {{ (deploy_proxy_fallback_direct | default(true) | bool) | ternary('true', 'false') }} \
+        && curl -fsSIL --noproxy '*' --connect-timeout "$connect_timeout" --max-time "$request_timeout" "$check_url" >/dev/null; then
+        printf '%s\n' direct
+      else
+        printf '%s\n' failed
+      fi
+    elif command -v wget >/dev/null 2>&1; then
+      if http_proxy="$proxy" https_proxy="$proxy" HTTP_PROXY="$proxy" HTTPS_PROXY="$proxy" \
+        wget -q --spider --timeout="$request_timeout" "$check_url"; then
+        printf '%s\n' proxy
+      elif {{ (deploy_proxy_fallback_direct | default(true) | bool) | ternary('true', 'false') }} \
+        && env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \
+          wget -q --spider --timeout="$request_timeout" "$check_url"; then
+        printf '%s\n' direct
+      else
+        printf '%s\n' failed
+      fi
+    else
+      printf '%s\n' failed
+    fi
+  register: deploy_proxy_probe
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  no_log: true
+  when:
+    - bootstrap_proxy_url | default('') | string | length > 0
+    - deploy_has_install_stage | bool
+    - not ansible_check_mode
+
+- name: Select deployment package connection mode
+  ansible.builtin.set_fact:
+    deploy_proxy_connection_mode: "{{ deploy_proxy_probe.stdout | default('failed') | trim }}"
+    deploy_proxy_url_effective: >-
+      {{ bootstrap_proxy_url
+         if (deploy_proxy_probe.stdout | default('') | trim) == 'proxy'
+         else '' }}
+  no_log: true
+  when: not (deploy_proxy_probe.skipped | default(false))
+
+- name: Report direct package index fallback
+  ansible.builtin.debug:
+    msg: >-
+      Configured bootstrap_proxy_url is unavailable on this host;
+      dependency installation will use the configured direct package index.
+  when: deploy_proxy_connection_mode == 'direct'
+
+- name: Fail when neither proxy nor direct package index is reachable
+  ansible.builtin.assert:
+    that:
+      - deploy_proxy_connection_mode != 'failed'
+    fail_msg: >-
+      The configured bootstrap_proxy_url is unavailable and the package index
+      cannot be reached directly. Start the local proxy and establish the SSH
+      RemoteForward, or omit bootstrap_proxy_url for direct deployment.
+
+- name: Build deployment environment
+  ansible.builtin.set_fact:
+    deploy_env_exports: |
+      export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+      export UV_DEFAULT_INDEX="{{ uv_index_url }}"
+      export UV_INDEX_URL="{{ uv_index_url }}"
+      export UV_SYSTEM_CERTS="{{ (uv_system_certs | default(true) | bool) | ternary('true', 'false') }}"
+      export UV_NATIVE_TLS="{{ (uv_native_tls | default(true) | bool) | ternary('true', 'false') }}"
+      export UV_HTTP_RETRIES="{{ uv_http_retries | default(5) | int }}"
+      export PIP_INDEX_URL="{{ uv_index_url }}"
+      export NPM_CONFIG_REGISTRY="{{ npm_registry_url }}"
+      export NVM_NODEJS_ORG_MIRROR="{{ node_dist_mirror_url }}"
+      {% for key, value in (deploy_extra_env | default({}) | dictsort) %}
+      export {{ key }}={{ value | quote }}
+      {% endfor %}
+      {% if deploy_proxy_url_effective | default('') | length > 0 %}
+      export http_proxy={{ deploy_proxy_url_effective | quote }}
+      export https_proxy={{ deploy_proxy_url_effective | quote }}
+      export HTTP_PROXY="$http_proxy"
+      export HTTPS_PROXY="$https_proxy"
+      export all_proxy="${all_proxy:-$http_proxy}"
+      export ALL_PROXY="${ALL_PROXY:-$all_proxy}"
+      {% elif deploy_proxy_connection_mode | default('disabled') == 'direct' %}
+      unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
+      {% endif %}
+      export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
+      [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
+  no_log: true
+
+- name: Deploy projects using archive strategy
+  ansible.builtin.include_tasks: "{{ deploy_tasks_dir }}/deploy_project_archive.yml"
+  loop: "{{ projects }}"
+  loop_control:
+    loop_var: project
+    label: "{{ project.name }}"
+  when:
+    - deploy_strategy | default('archive') == "archive"
+    - not ansible_check_mode
+    - deploy_project_filter | length == 0 or project.name in deploy_project_filter
+
+- name: Show project source validation result
+  ansible.builtin.debug:
+    msg: "Validated project sources: {{ deploy_project_filter | default([]) | join(', ') or 'all' }}"
+  when: ansible_check_mode
+
+- name: Unsupported deploy strategy
+  ansible.builtin.fail:
+    msg: "Unsupported deploy_strategy={{ deploy_strategy }}. Supported: archive"
+  when: deploy_strategy | default('archive') != "archive"

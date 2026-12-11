@@ -1,0 +1,68 @@
+---
+- name: Initialize FastAPI app selection
+  ansible.builtin.set_fact:
+    fastapi_needs_hardware_facts: false
+    fastapi_selected_app_names: []
+
+- name: Select FastAPI app names for this host
+  ansible.builtin.set_fact:
+    fastapi_selected_app_names: "{{ fastapi_selected_app_names + [app.name] }}"
+    fastapi_needs_hardware_facts: >-
+      {{ fastapi_needs_hardware_facts or (app.gather_facts | default(false) | bool) }}
+  vars:
+    fastapi_app_host_filter: >-
+      {{
+        (
+          app.hosts
+          if (app.hosts is defined and app.hosts is not string)
+          else ((app.hosts | default('') | string).split(','))
+        )
+        | map('trim')
+        | reject('equalto', '')
+        | list
+      }}
+  loop: "{{ fastapi_apps }}"
+  loop_control:
+    label: "{{ app.name | default('unknown') }}"
+    loop_var: app
+  when:
+    - fastapi_app_filter | length == 0 or app.name in fastapi_app_filter
+    - fastapi_project | default('') | length == 0 or app.project | default('') == fastapi_project
+    - >-
+      fastapi_app_host_filter | length == 0
+      or inventory_hostname in fastapi_app_host_filter
+      or (ansible_host | default('')) in fastapi_app_host_filter
+      or (group_names | intersect(fastapi_app_host_filter) | length > 0)
+
+- name: Gather hardware facts for selected FastAPI apps
+  ansible.builtin.setup:
+    gather_subset:
+      - "!all"
+      - "hardware"
+  when: fastapi_needs_hardware_facts | bool
+
+- name: Resolve selected FastAPI apps
+  ansible.builtin.set_fact:
+    fastapi_selected_apps: []
+
+- name: Apply environment overrides to selected FastAPI apps
+  ansible.builtin.set_fact:
+    fastapi_selected_apps: >-
+      {{
+        fastapi_selected_apps
+        + [app | combine(fastapi_app_overrides.get(app.name, {}), recursive=True)]
+      }}
+  loop: "{{ fastapi_apps }}"
+  loop_control:
+    label: "{{ app.name }}"
+    loop_var: app
+  when: app.name in fastapi_selected_app_names
+
+# Validate the effective name after overrides; validating only fastapi_apps
+# would allow an environment override to target a protected Flow unit.
+- name: Protect effective FastAPI service identities
+  ansible.builtin.include_tasks: legacy_service_guard.yml
+  vars:
+    legacy_service_names: "{{ fastapi_selected_apps | map(attribute='name') | list }}"
+  when: fastapi_action | default('apply') not in ['status', 'logs']
+  tags: [always]

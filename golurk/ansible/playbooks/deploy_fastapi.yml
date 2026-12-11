@@ -1,0 +1,91 @@
+---
+- name: Validate FastAPI environment deployment
+  hosts: localhost
+  gather_facts: false
+  environment:
+    GOLURK_STATE_ROOT: "{{ golurk_state_root | default('/var/lib/golurk/flow') }}"
+  tags: [always]
+  vars_files:
+    - "{{ projects_config_file | default(golurk_config_root ~ '/projects.yml') }}"
+    - "{{ fastapi_config_file | default(golurk_config_root ~ '/apps/fastapi/fastapi.yml') }}"
+  vars:
+    fastapi_config_root: >-
+      {{
+        (fastapi_config_file | dirname)
+        if fastapi_config_file is defined
+        else golurk_config_root ~ '/apps/fastapi'
+      }}
+  tasks:
+    - name: Load FastAPI application and environment configuration
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/../tasks/fastapi_load_config.yml"
+
+    - name: Validate deployment inputs
+      ansible.builtin.assert:
+        that:
+          - deploy_env | default('') in golurk_environments
+          - app_name | default('') | length > 0
+        fail_msg: "Set deploy_env to a registered FastAPI environment and provide app_name"
+
+    - name: Resolve requested FastAPI app
+      ansible.builtin.set_fact:
+        deployment_apps: >-
+          {{ fastapi_apps | selectattr('name', 'equalto', app_name) | list }}
+
+    - name: Validate deployment request
+      ansible.builtin.assert:
+        that:
+          - deployment_apps | length == 1
+          - deployment_apps[0].hosts is string
+          - deployment_apps[0].hosts | length > 0
+          - deployment_apps[0].project is defined
+          - deployment_apps[0].project in (projects | map(attribute='name') | list)
+          - groups[deployment_apps[0].hosts ~ '_' ~ deploy_env] | default([]) | length > 0
+        fail_msg: >-
+          app_name must identify one app backed by a non-empty
+          environment role group and a configured project.
+
+    - name: Build deployment target group
+      ansible.builtin.add_host:
+        name: "{{ item }}"
+        groups: fastapi_deployment_targets
+        deploy_project_names: "{{ deployment_apps[0].project }}"
+        fastapi_app_names: "{{ deployment_apps[0].name }}"
+      loop: "{{ groups[deployment_apps[0].hosts ~ '_' ~ deploy_env] }}"
+      changed_when: false
+
+- name: Show FastAPI environment deployment plan
+  hosts: fastapi_deployment_targets
+  gather_facts: false
+  environment:
+    GOLURK_STATE_ROOT: "{{ golurk_state_root | default('/var/lib/golurk/flow') }}"
+  tags: [plan]
+  tasks:
+    - name: Show deployment targets
+      ansible.builtin.debug:
+        msg:
+          environment: "{{ deploy_env }}"
+          app: "{{ fastapi_app_names }}"
+          project: "{{ deploy_project_names }}"
+          service_hosts: "{{ ansible_play_hosts_all | length }}"
+          service_host_names: "{{ ansible_play_hosts_all }}"
+          nginx_host_names: "{{ groups['nginx_servers_' ~ deploy_env] | default([]) }}"
+          nginx_hosts: "{{ groups['nginx_servers_' ~ deploy_env] | default([]) | length }}"
+          batch_size: "{{ play_serial | int }}"
+          forks: "{{ ansible_forks }}"
+      run_once: true
+
+- import_playbook: deploy_projects.yml
+  tags: [deploy]
+  vars:
+    target_group: fastapi_deployment_targets
+
+- import_playbook: fastapi/apply.yml
+  tags: [service]
+  vars:
+    target_group: fastapi_deployment_targets
+    fastapi_force_restart: true
+
+- import_playbook: nginx/apply.yml
+  tags: [nginx]
+  vars:
+    nginx_hosts: "nginx_servers_{{ deploy_env }}"

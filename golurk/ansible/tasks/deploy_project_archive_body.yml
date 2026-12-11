@@ -1,0 +1,501 @@
+---
+- name: Set project source metadata for {{ project.name }}
+  ansible.builtin.set_fact:
+    project_source_kind: "{{ 'archive_url' if project.archive_url is defined else 'git_archive' if project.git_repo_path is defined else 'archive_path' if project.archive_path is defined else 'local_path' }}"
+    project_source_path: "{{ project.archive_path | default(project.local_path | default(project.git_repo_path | default(''))) }}"
+    project_source_description: "{{ 'archive_url (redacted)' if project.archive_url is defined else project.git_repo_path ~ '@' ~ (project.git_ref | default('HEAD')) if project.git_repo_path is defined else project.archive_path if project.archive_path is defined else project.local_path }}"
+
+- name: Check local source for {{ project.name }}
+  ansible.builtin.stat:
+    path: "{{ project_source_path }}"
+    follow: true
+  delegate_to: localhost
+  become: false
+  vars:
+    ansible_become: false
+  register: project_source_stat
+  when: project_source_kind != "archive_url"
+
+- name: Fail if local source is invalid for {{ project.name }}
+  ansible.builtin.assert:
+    that:
+      - project_source_stat.stat.exists
+      - (project_source_stat.stat.isdir | default(false)) or (project_source_stat.stat.isreg | default(false))
+    fail_msg: >-
+      Local source for {{ project.name }} must be an existing directory or archive file/repository:
+      {{ project_source_path }}
+  when: project_source_kind != "archive_url"
+
+- name: Validate existing archive file source for {{ project.name }}
+  ansible.builtin.assert:
+    that:
+      - project_source_stat.stat.isreg | default(false)
+    fail_msg: "archive_path for {{ project.name }} must point to an existing archive file: {{ project_source_path }}"
+  when: project_source_kind == "archive_path"
+
+- name: Validate git archive source for {{ project.name }}
+  ansible.builtin.assert:
+    that:
+      - project_source_stat.stat.isdir | default(false)
+      - (project.archive_format | default('zip')) in ['zip', 'tar', 'tar.gz', 'tgz']
+    fail_msg: >-
+      git_repo_path for {{ project.name }} must be an existing git work tree
+      and archive_format must be one of: zip, tar, tar.gz, tgz.
+  when: project_source_kind == "git_archive"
+
+- name: Set git archive options for {{ project.name }}
+  ansible.builtin.set_fact:
+    project_git_archive_format: "{{ project.archive_format | default('zip') }}"
+    project_git_archive_suffix: "{{ {'zip': '.zip', 'tar': '.tar', 'tar.gz': '.tar.gz', 'tgz': '.tgz'}[project.archive_format | default('zip')] }}"
+    project_git_archive_prefix: "{{ project.archive_prefix | default(((project.archive_root_dir ~ '/') if project.archive_root_dir is defined else '')) }}"
+  when: project_source_kind == "git_archive"
+
+- name: Create local temp archive for directory source {{ project.name }}
+  ansible.builtin.tempfile:
+    state: file
+    suffix: "-{{ project.name }}.tar.gz"
+  delegate_to: localhost
+  become: false
+  vars:
+    ansible_become: false
+  register: project_dir_archive
+  when:
+    - project_source_kind == "local_path"
+    - project_source_stat.stat.isdir
+
+- name: Build project archive from directory source for {{ project.name }}
+  ansible.builtin.shell: |
+    set -Eeuo pipefail
+    tar -czf {{ project_dir_archive.path | quote }} \
+    {% for pattern in (deploy_common_excludes + (project.excludes | default([]))) %}
+      --exclude={{ pattern | quote }} \
+    {% endfor %}
+      -C {{ project_source_path | quote }} .
+  args:
+    executable: /bin/bash
+  delegate_to: localhost
+  become: false
+  vars:
+    ansible_become: false
+  when:
+    - project_source_kind == "local_path"
+    - project_source_stat.stat.isdir
+
+- name: Create local temp archive for git source {{ project.name }}
+  ansible.builtin.tempfile:
+    state: file
+    suffix: "-{{ project.name }}{{ project_git_archive_suffix }}"
+  delegate_to: localhost
+  become: false
+  vars:
+    ansible_become: false
+  register: project_git_archive
+  when: project_source_kind == "git_archive"
+
+- name: Build project archive from git commit for {{ project.name }}
+  ansible.builtin.shell: |
+    set -Eeuo pipefail
+    repo={{ project_source_path | quote }}
+    ref={{ project.git_ref | default('HEAD') | quote }}
+    fmt={{ project_git_archive_format | quote }}
+    prefix={{ project_git_archive_prefix | quote }}
+
+    if [ -n "$prefix" ] && [[ "$prefix" != */ ]]; then
+      prefix="${prefix}/"
+    fi
+
+    git -C "$repo" rev-parse --verify "${ref}^{commit}" >/dev/null
+    if [ -n "$prefix" ]; then
+      git -C "$repo" archive --format="$fmt" --prefix="$prefix" -o {{ project_git_archive.path | quote }} "$ref"
+    else
+      git -C "$repo" archive --format="$fmt" -o {{ project_git_archive.path | quote }} "$ref"
+    fi
+  args:
+    executable: /bin/bash
+  delegate_to: localhost
+  become: false
+  vars:
+    ansible_become: false
+  when: project_source_kind == "git_archive"
+
+- name: Set download filename for archive URL source {{ project.name }}
+  ansible.builtin.set_fact:
+    project_download_filename: >-
+      {{
+        project.archive_filename
+        | default((project.archive_url | regex_replace('[?#].*$', '') | basename), true)
+        | default(project.name ~ '.zip', true)
+      }}
+  when: project_source_kind == "archive_url"
+
+- name: Create local temp directory for archive URL source {{ project.name }}
+  ansible.builtin.tempfile:
+    state: directory
+    suffix: "-{{ project.name }}-archive"
+  delegate_to: localhost
+  become: false
+  vars:
+    ansible_become: false
+  register: project_download_dir
+  when: project_source_kind == "archive_url"
+
+- name: Download archive URL source for {{ project.name }}
+  ansible.builtin.get_url:
+    url: "{{ project.archive_url }}"
+    dest: "{{ project_download_dir.path }}/{{ project_download_filename }}"
+    mode: "0600"
+    force: true
+    checksum: "{{ project.archive_checksum | default(omit) }}"
+    headers: "{{ project.archive_headers | default(omit) }}"
+  delegate_to: localhost
+  become: false
+  vars:
+    ansible_become: false
+  when: project_source_kind == "archive_url"
+  no_log: true
+
+- name: Use generated directory archive for {{ project.name }}
+  ansible.builtin.set_fact:
+    project_resolved_archive_path: "{{ project_dir_archive.path }}"
+  when:
+    - project_source_kind == "local_path"
+    - project_source_stat.stat.isdir
+
+- name: Use existing local file source for {{ project.name }}
+  ansible.builtin.set_fact:
+    project_resolved_archive_path: "{{ project_source_path }}"
+  when:
+    - project_source_kind in ["local_path", "archive_path"]
+    - project_source_stat.stat.isreg | default(false)
+
+- name: Use generated git archive for {{ project.name }}
+  ansible.builtin.set_fact:
+    project_resolved_archive_path: "{{ project_git_archive.path }}"
+  when: project_source_kind == "git_archive"
+
+- name: Use downloaded archive for {{ project.name }}
+  ansible.builtin.set_fact:
+    project_resolved_archive_path: "{{ project_download_dir.path }}/{{ project_download_filename }}"
+  when: project_source_kind == "archive_url"
+
+- name: Check frozen archive digest before changing the destination
+  ansible.builtin.stat:
+    path: "{{ project_resolved_archive_path }}"
+    checksum_algorithm: sha256
+    follow: false
+  delegate_to: localhost
+  become: false
+  vars:
+    ansible_become: false
+  register: project_frozen_archive
+  when: project.archive_sha256 is defined
+
+- name: Reject changed frozen archive
+  ansible.builtin.assert:
+    that:
+      - project_frozen_archive.stat.isreg | default(false)
+      - not (project_frozen_archive.stat.islnk | default(false))
+      - project_frozen_archive.stat.checksum | default('') == project.archive_sha256
+    fail_msg: 'Frozen source archive changed or is not a regular file; destination was not modified.'
+  when: project.archive_sha256 is defined
+
+- name: Set remote archive path for {{ project.name }}
+  ansible.builtin.set_fact:
+    project_remote_archive_path: "/tmp/{{ project.name }}-ansible-{{ project_resolved_archive_path | basename }}"
+
+- name: Resolve remote ownership for {{ project.name }}
+  ansible.builtin.set_fact:
+    project_deploy_owner: "{{ project.owner | default(deploy_owner | default(ansible_user | default(ansible_ssh_user | default(''))), true) }}"
+    project_deploy_group: "{{ project.group | default(deploy_group | default(''), true) }}"
+
+- name: Set install policy for {{ project.name }}
+  ansible.builtin.set_fact:
+    project_install_policy: >-
+      {{
+        project.install_policy
+        | default(
+            (project.install_on_first_deploy_only | default(false) | bool)
+            | ternary('first_deploy', deploy_install_policy | default('always'))
+          )
+      }}
+    project_install_marker_path: >-
+      {{ project.install_marker_path | default(project.remote_path ~ '/' ~ (deploy_install_marker_name | default('.ansible_install_done'))) }}
+    project_install_async_timeout: "{{ project.install_async_timeout | default(deploy_install_async_timeout | default(0)) }}"
+    project_install_async_poll: "{{ project.install_async_poll | default(deploy_install_async_poll | default(15)) }}"
+
+- name: Validate install policy for {{ project.name }}
+  ansible.builtin.assert:
+    that:
+      - project_install_policy in ['always', 'first_deploy', 'never']
+    fail_msg: >-
+      Invalid install_policy={{ project_install_policy }} for {{ project.name }}.
+      Supported values: always, first_deploy, never.
+
+- name: Validate install async settings for {{ project.name }}
+  ansible.builtin.assert:
+    that:
+      - project_install_async_timeout | int >= 0
+      - (project_install_async_timeout | int == 0) or (project_install_async_poll | int > 0)
+    fail_msg: >-
+      Invalid install async settings for {{ project.name }}:
+      install_async_timeout/deploy_install_async_timeout must be >= 0 and
+      install_async_poll/deploy_install_async_poll must be > 0 when async is enabled.
+
+- name: Prepare remote project directory for {{ project.name }}
+  block:
+    - name: Ensure parent directory exists for {{ project.name }}
+      ansible.builtin.file:
+        path: "{{ project.remote_path | dirname }}"
+        state: directory
+        mode: "0755"
+        owner: "{{ project_deploy_owner if (project_deploy_owner | string | length > 0) else omit }}"
+        group: "{{ project_deploy_group if (project_deploy_group | string | length > 0) else omit }}"
+
+    - name: Remove old project directory for {{ project.name }}
+      ansible.builtin.file:
+        path: "{{ project.remote_path }}"
+        state: absent
+      when: project.clean | default(deploy_clean | default(false)) | bool
+
+    - name: Ensure project directory exists for {{ project.name }}
+      ansible.builtin.file:
+        path: "{{ project.remote_path }}"
+        state: directory
+        mode: "0755"
+        owner: "{{ project_deploy_owner if (project_deploy_owner | string | length > 0) else omit }}"
+        group: "{{ project_deploy_group if (project_deploy_group | string | length > 0) else omit }}"
+
+    - name: Repair project directory ownership for {{ project.name }}
+      ansible.builtin.file:
+        path: "{{ project.remote_path }}"
+        state: directory
+        owner: "{{ project_deploy_owner if (project_deploy_owner | string | length > 0) else omit }}"
+        group: "{{ project_deploy_group if (project_deploy_group | string | length > 0) else omit }}"
+        recurse: true
+      when:
+        - deploy_fix_ownership | default(false) | bool
+        - (project_deploy_owner | string | length > 0) or (project_deploy_group | string | length > 0)
+  become: "{{ deploy_become | default(false) | bool }}"
+  vars:
+    # inventory may set ansible_become=false globally so normal install commands
+    # run as the SSH user. These directory-prep tasks intentionally override it.
+    ansible_become: "{{ deploy_become | default(false) | bool }}"
+
+- name: Show deploy mode for {{ project.name }}
+  ansible.builtin.debug:
+    msg: >-
+      Deploying {{ project.name }} to {{ project.remote_path }};
+      source={{ project_source_description }};
+      source_type={{ project_source_kind }};
+      archive={{ project_resolved_archive_path }};
+      clean={{ project.clean | default(deploy_clean | default(false)) | bool }};
+      deploy_become={{ deploy_become | default(false) | bool }};
+      deploy_owner={{ project_deploy_owner | default('') }};
+      remote-only files will {{ 'be removed' if (project.clean | default(deploy_clean | default(false)) | bool) else 'be preserved' }}.
+
+- name: Check install marker for {{ project.name }}
+  ansible.builtin.stat:
+    path: "{{ project_install_marker_path }}"
+  register: project_install_marker
+  when: project_install_policy == "first_deploy"
+
+- name: Decide whether to install dependencies for {{ project.name }}
+  ansible.builtin.set_fact:
+    project_install_should_run: >-
+      {{
+        (project.install_commands | default([]) | length > 0)
+        and project_install_policy != 'never'
+        and (
+          project_install_policy == 'always'
+          or not (project_install_marker.stat.exists | default(false))
+        )
+      }}
+
+- name: Show install decision for {{ project.name }}
+  ansible.builtin.debug:
+    msg: >-
+      install_policy={{ project_install_policy }};
+      install_marker={{ project_install_marker_path }};
+      marker_exists={{ project_install_marker.stat.exists | default(false) }};
+      install_should_run={{ project_install_should_run }};
+      install_async_timeout={{ project_install_async_timeout }};
+      install_async_poll={{ project_install_async_poll }}.
+
+- name: Upload archive for {{ project.name }}
+  ansible.builtin.copy:
+    src: "{{ project_resolved_archive_path }}"
+    dest: "{{ project_remote_archive_path }}"
+    mode: "0600"
+
+- name: Extract archive for {{ project.name }}
+  ansible.builtin.unarchive:
+    src: "{{ project_remote_archive_path }}"
+    dest: "{{ project.remote_path }}"
+    remote_src: true
+
+- name: Strip archive top-level directory for {{ project.name }}
+  ansible.builtin.shell: |
+    set -Eeuo pipefail
+    dest={{ project.remote_path | quote }}
+    root={{ project.archive_root_dir | default('') | quote }}
+
+    if [ -n "$root" ]; then
+      top="$dest/$root"
+    else
+      entry_count="$(find "$dest" -mindepth 1 -maxdepth 1 -printf '.\n' | wc -l | tr -d ' ')"
+      top="$(find "$dest" -mindepth 1 -maxdepth 1 -print -quit)"
+      if [ "$entry_count" -ne 1 ] || [ ! -d "$top" ]; then
+        echo "archive_strip_top_dir=true requires archive_root_dir when ${dest} is not empty or archive has multiple top-level entries"
+        exit 1
+      fi
+    fi
+
+    if [ ! -d "$top" ]; then
+      echo "archive root directory not found: $top"
+      exit 1
+    fi
+
+    dest_abs="$(readlink -f "$dest")"
+    top_abs="$(readlink -f "$top")"
+    case "$top_abs" in
+      "$dest_abs"/*) ;;
+      *)
+        echo "refuse to remove archive root outside deploy dir: top=$top_abs dest=$dest_abs"
+        exit 1
+        ;;
+    esac
+
+    # Do not use `mv` here:
+    # - moving the whole top dir would keep the unwanted top-level directory;
+    # - moving only its children does not merge existing directories reliably when clean=false.
+    # `cp -a top/. dest/` gives overlay semantics, then we remove only the extracted top dir.
+    shopt -s dotglob nullglob
+    cp -a "$top"/. "$dest"/
+    rm -rf -- "$top"
+  args:
+    executable: /bin/bash
+  when: project.archive_strip_top_dir | default(false) | bool
+
+- name: Remove remote archive for {{ project.name }}
+  ansible.builtin.file:
+    path: "{{ project_remote_archive_path }}"
+    state: absent
+  when: deploy_remove_remote_archive | default(true) | bool
+
+- name: Remove generated directory archive for {{ project.name }}
+  ansible.builtin.file:
+    path: "{{ project_dir_archive.path }}"
+    state: absent
+  delegate_to: localhost
+  become: false
+  vars:
+    ansible_become: false
+  when:
+    - project_source_kind == "local_path"
+    - project_source_stat.stat.isdir
+
+- name: Remove generated git archive for {{ project.name }}
+  ansible.builtin.file:
+    path: "{{ project_git_archive.path }}"
+    state: absent
+  delegate_to: localhost
+  become: false
+  vars:
+    ansible_become: false
+  when: project_source_kind == "git_archive"
+
+- name: Remove downloaded archive directory for {{ project.name }}
+  ansible.builtin.file:
+    path: "{{ project_download_dir.path }}"
+    state: absent
+  delegate_to: localhost
+  become: false
+  vars:
+    ansible_become: false
+  when: project_source_kind == "archive_url"
+
+- name: Repair virtualenv ownership before first install for {{ project.name }}
+  block:
+    - name: Check virtualenv directory before install for {{ project.name }}
+      ansible.builtin.stat:
+        path: "{{ project_venv_dir }}"
+      register: project_venv_stat
+
+    - name: Probe virtualenv ownership drift for {{ project.name }}
+      ansible.builtin.shell: |
+        set -Eeuo pipefail
+        target={{ project_venv_dir | quote }}
+        owner={{ project_deploy_owner | quote }}
+        group={{ project_deploy_group | quote }}
+
+        if [ -n "$group" ]; then
+          find "$target" -xdev \( ! -user "$owner" -o ! -group "$group" \) -print -quit
+        else
+          find "$target" -xdev ! -user "$owner" -print -quit
+        fi
+      args:
+        executable: /bin/bash
+      register: project_venv_ownership_drift
+      changed_when: false
+      when: project_venv_stat.stat.isdir | default(false)
+
+    - name: Repair virtualenv ownership before install for {{ project.name }}
+      ansible.builtin.file:
+        path: "{{ project_venv_dir }}"
+        state: directory
+        owner: "{{ project_deploy_owner }}"
+        group: "{{ project_deploy_group if (project_deploy_group | string | length > 0) else omit }}"
+        recurse: true
+      when:
+        - project_venv_stat.stat.isdir | default(false)
+        - project_venv_ownership_drift.stdout | default('') | string | length > 0
+
+    - name: Mark virtualenv ownership checked
+      ansible.builtin.set_fact:
+        deploy_venv_ownership_repaired_paths: "{{ (deploy_venv_ownership_repaired_paths | default([])) + [project_venv_dir] }}"
+      when: project_venv_stat.stat.isdir | default(false)
+  become: "{{ deploy_become | default(false) | bool }}"
+  vars:
+    ansible_become: "{{ deploy_become | default(false) | bool }}"
+    project_venv_dir: "{{ project.venv_dir | default(venv_dir | default('')) }}"
+  when:
+    - project_install_should_run | bool
+    - deploy_fix_venv_ownership | default(false) | bool
+    - project_venv_dir not in (deploy_venv_ownership_repaired_paths | default([]))
+    - project_deploy_owner | string | length > 0
+    - project_venv_dir | string | length > 0
+
+- name: Install dependencies for {{ project.name }}
+  ansible.builtin.shell: |
+    set -Eeuo pipefail
+    {{ deploy_env_exports | default('') }}
+    project_venv={{ project.venv_dir | default(venv_dir | default('')) | quote }}
+    if [ -n "$project_venv" ] && [ -f "$project_venv/bin/activate" ]; then
+      . "$project_venv/bin/activate"
+    fi
+    # Run the ordered command list in one remote shell/SSH task. Besides
+    # preserving nvm/venv state, this avoids a fresh bastion handshake between
+    # adjacent install steps such as pip install and native-addon compilation.
+    {% for command in (project.install_commands | default([])) %}
+    {{ command }}
+    {% endfor %}
+  args:
+    executable: /bin/bash
+    chdir: "{{ project.install_chdir | default(project.remote_path) }}"
+  when: project_install_should_run | bool
+  async: "{{ project_install_async_timeout | int }}"
+  poll: "{{ project_install_async_poll | int }}"
+  no_log: "{{ project.install_no_log | default(true) | bool }}"
+
+- name: Write install marker for {{ project.name }}
+  ansible.builtin.copy:
+    dest: "{{ project_install_marker_path }}"
+    mode: "0644"
+    content: |
+      project={{ project.name }}
+      installed_at={{ lookup('pipe', 'date -u +%Y-%m-%dT%H:%M:%SZ') }}
+      install_policy={{ project_install_policy }}
+      source={{ project_source_description }}
+  when:
+    - project_install_should_run | bool
+    - project_install_policy == "first_deploy"

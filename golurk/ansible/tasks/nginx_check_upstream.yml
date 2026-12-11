@@ -1,0 +1,39 @@
+---
+- name: Resolve Nginx upstream backend hosts
+  ansible.builtin.set_fact:
+    nginx_backend_hosts: []
+
+- name: Select Nginx upstream backends in this environment
+  ansible.builtin.set_fact:
+    nginx_backend_hosts: "{{ nginx_backend_hosts + [backend_host] }}"
+  loop: "{{ groups[nginx_upstream.group | default(nginx_default_upstream_group)] | default([]) }}"
+  loop_control:
+    label: "{{ backend_host }}"
+    loop_var: backend_host
+  when: hostvars[backend_host].deployment_environment | default('') == deployment_environment
+
+- name: Validate Nginx backend private addresses
+  ansible.builtin.assert:
+    that:
+      - hostvars[backend_host].private_ip is defined
+      - hostvars[backend_host].private_ip | default('') | string | trim | length > 0
+    fail_msg: >-
+      Backend {{ backend_host }} must define private_ip for service traffic.
+      ansible_host is only used for SSH and cannot replace a backend address.
+  loop: "{{ nginx_backend_hosts }}"
+  loop_control:
+    label: "{{ backend_host }}"
+    loop_var: backend_host
+
+- name: Check Nginx access to upstream backends
+  ansible.builtin.wait_for:
+    host: "{{ hostvars[backend_host].private_ip }}"
+    port: "{{ hostvars[backend_host].nginx_node_port | default(nginx_upstream.port | default(nginx_default_upstream_port)) }}"
+    connect_timeout: "{{ nginx_upstream_check_connect_timeout | default(2) }}"
+    timeout: "{{ nginx_upstream_check_timeout | default(5) }}"
+    state: started
+  loop: "{{ nginx_backend_hosts }}"
+  loop_control:
+    label: "{{ backend_host }}"
+    loop_var: backend_host
+  when: nginx_validate_upstreams | default(true) | bool

@@ -1,0 +1,58 @@
+---
+# One audited command interface; the receipt remains on the host between calls.
+- name: Write deployment command using references and digests
+  ansible.builtin.copy:
+    dest: "{{ deployment_request_path }}"
+    mode: '0600'
+    content: >-
+      {{ {'plan': frozen_deployment, 'node': inventory_hostname,
+          'operation_id': deployment_operation_id, 'flow_run_id': deployment_run_id,
+          'incident_id': deployment_incident_id | default(none),
+          'expected_generations': deployment_expected_generations | default({}),
+          'command': deployment_command} | combine(deployment_command_arguments | default({})) | to_nice_json }}
+  no_log: true
+  timeout: 60
+
+- name: Invoke the bounded host deployment command
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/python3
+      - -B
+      - "{{ deployment_runtime_root }}/deployment_flow_remote.py"
+      - --request
+      - "{{ deployment_request_path }}"
+      - --result
+      - "{{ deployment_result_path }}"
+      - --state-dir
+      - "{{ deployment_state_root }}"
+  register: deployment_command_execution
+  changed_when: deployment_command != 'query'
+  failed_when: false
+  timeout: "{{ deployment_command_timeout | default(60 if deployment_command == 'query' else ((deployment_host.stages | selectattr('id', 'equalto', deployment_budget_stage) | first).timeout_seconds | int + 15)) | int }}"
+  vars:
+    deployment_budget_stage: >-
+      {{ 'host.prepare' if deployment_command == 'begin' else
+         'host.postcheck' if deployment_command in ['finalize', 'query'] else
+         'instances.apply' if deployment_command == 'flow' else
+         'project.' ~ deployment_command_arguments.project_name ~ '.' ~ deployment_command
+         if deployment_command in ['dependencies', 'verify'] else
+         deployment_command_arguments.stage_id }}
+  no_log: true
+
+- name: Require a durable host receipt
+  ansible.builtin.assert:
+    that:
+      - deployment_command_execution.rc == 0
+    fail_msg: 'Host command did not confirm a durable receipt; retain the reservation and reconcile before retrying.'
+
+- name: Read only the sanitized command response
+  ansible.builtin.set_fact:
+    deployment_response: "{{ deployment_command_execution.stdout | from_json }}"
+  no_log: true
+
+- name: Require confirmed stage success before dependent work
+  ansible.builtin.assert:
+    that:
+      - deployment_response.status == 'success'
+    fail_msg: 'Deployment stage failed or remains unknown; dependent stages were not authorized.'
+  when: not (deployment_command_allow_failure | default(false) | bool)

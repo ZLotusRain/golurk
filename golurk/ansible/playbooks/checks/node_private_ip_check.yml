@@ -1,0 +1,28 @@
+---
+- name: Check node private IP candidates
+  hosts: "{{ node_target_group | default('node_servers') }}"
+  gather_facts: false
+  environment:
+    GOLURK_STATE_ROOT: "{{ golurk_state_root | default('/var/lib/golurk/flow') }}"
+  serial: "{{ play_serial | default(1) }}"
+
+  tasks:
+    - name: Print private IP candidates
+      ansible.builtin.shell: |
+        set -Eeuo pipefail
+        echo "inventory_host={{ inventory_hostname }}"
+        echo "hostname=$(hostname)"
+        ip -o -4 addr show scope global | awk '{print $2, $4}'
+        echo "private_candidates=$(ip -o -4 addr show scope global | awk '{print $4}' | cut -d/ -f1 | grep -E '^(10\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|192\.168\.)' | paste -sd, - || true)"
+        primary_private_ip="$(ip -o -4 addr show scope global | awk '{print $4}' | cut -d/ -f1 | grep -E '^(10\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|192\.168\.)' | head -1 || true)"
+        if [ -n "$primary_private_ip" ]; then
+          echo "inventory_hint={{ inventory_hostname }} private_ip=$primary_private_ip nginx_node_port=8100"
+        fi
+      args:
+        executable: /bin/bash
+      register: private_ip_check
+      changed_when: false
+
+    - name: Show private IP candidates
+      ansible.builtin.debug:
+        msg: "{{ private_ip_check.stdout_lines }}"

@@ -1,0 +1,355 @@
+---
+- name: Apply FastAPI services
+  hosts: "{{ target_group | default('target_servers') }}"
+  gather_facts: false
+  environment:
+    GOLURK_STATE_ROOT: "{{ golurk_state_root | default('/var/lib/golurk/flow') }}"
+  serial: "{{ play_serial | default(1) }}"
+  become: "{{ fastapi_become | default(false) | bool }}"
+
+  vars_files:
+    - "{{ fastapi_config_file | default(golurk_config_root ~ '/apps/fastapi/fastapi.yml') }}"
+
+  vars:
+    fastapi_config_root: >-
+      {{
+        (fastapi_config_file | dirname)
+        if fastapi_config_file is defined
+        else golurk_config_root ~ '/apps/fastapi'
+      }}
+    fastapi_default_backend: "{{ fastapi_backend | default('systemd') }}"
+    fastapi_standalone_state_action_map:
+      started: start
+      stopped: stop
+      restarted: restart
+      status: status
+
+  handlers:
+    - name: Reload FastAPI systemd
+      ansible.builtin.systemd:
+        daemon_reload: true
+
+  tasks:
+    - name: Load FastAPI application and environment configuration
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/../../tasks/fastapi_load_config.yml"
+
+    - name: Build FastAPI app name filter
+      ansible.builtin.set_fact:
+        fastapi_app_filter: "{{ (fastapi_app_names | default('') | string).split(',') | map('trim') | reject('equalto', '') | list }}"
+
+    - name: Validate FastAPI backend and app definitions are provided
+      ansible.builtin.assert:
+        that:
+          - fastapi_default_backend in ['systemd', 'standalone']
+          - fastapi_apps is defined
+          - fastapi_apps | length > 0
+        fail_msg: "Invalid FastAPI backend or empty configs/fastapi/apps directory"
+
+    - name: Validate selected FastAPI app names exist
+      ansible.builtin.assert:
+        that:
+          - fastapi_app_filter | difference(fastapi_apps | map(attribute='name') | list) | length == 0
+        fail_msg: >-
+          fastapi_app_names contains unknown app(s):
+          {{ fastapi_app_filter | difference(fastapi_apps | map(attribute='name') | list) | join(', ') }}
+
+    - name: Validate FastAPI app definitions
+      ansible.builtin.assert:
+        that:
+          - app.name is defined
+          - app.name is match('^[A-Za-z0-9_.@-]+$')
+          - app.chdir is defined
+          - app.command is defined or app.module is defined
+          - app.state | default('started') in ['started', 'stopped', 'restarted', 'status']
+          - app.backend | default(fastapi_default_backend) in ['systemd', 'standalone']
+          - app.secret_env | default({}) | type_debug == 'dict'
+          - >-
+            app.secret_env | default({}) | length == 0
+            or app.backend | default(fastapi_default_backend) == 'systemd'
+          - >-
+            app.healthcheck is not defined
+            or (
+              app.healthcheck | type_debug == 'dict'
+              and app.healthcheck.port is defined
+              and app.healthcheck.port | int > 0
+            )
+        fail_msg: "Invalid FastAPI app definition: {{ app }}"
+      loop: "{{ fastapi_apps }}"
+      loop_control:
+        label: "{{ app.name | default('unknown') }}"
+        loop_var: app
+      no_log: "{{ app.no_log | default(false) | bool or app.secret_env | default({}) | length > 0 }}"
+
+    - name: Select FastAPI apps and gather required facts
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/../../tasks/fastapi_select_apps.yml"
+
+    - name: Inspect effective FastAPI systemd identities before mutation
+      ansible.builtin.include_tasks: ../../tasks/legacy_service_runtime_guard.yml
+      loop: "{{ fastapi_selected_apps }}"
+      loop_control:
+        loop_var: legacy_selected_app
+        label: "{{ legacy_selected_app.name }}"
+      vars:
+        legacy_effective_service_name: "{{ legacy_selected_app.name }}"
+        legacy_unit_directory: "{{ fastapi_systemd_unit_dir | default('/etc/systemd/system') }}"
+        legacy_allow_missing_unit: true
+      when:
+        - legacy_selected_app.backend | default(fastapi_default_backend) == 'systemd'
+
+    - name: Maintain FastAPI secret files under the shared resource reservation
+      when: fastapi_selected_apps | selectattr('secret_env', 'defined') | list | length > 0
+      block:
+        - name: Admit FastAPI secret directory mutation
+          ansible.builtin.include_tasks: ../../tasks/legacy_mutation_guard.yml
+          vars:
+            legacy_mutation_request:
+              operation: "{{ 'mutation_check' if ansible_check_mode else 'mutation_begin' }}"
+              kind: allocator
+              node: "{{ inventory_hostname }}"
+              targets: "{{ [fastapi_secret_env_dir] }}"
+              flow_stage: null
+
+        - name: Retain FastAPI secret reservation identity
+          ansible.builtin.set_fact:
+            legacy_fastapi_environment_lease: "{{ legacy_mutation_response.stdout | from_json }}"
+          no_log: true
+
+        - name: Complete FastAPI secret writes before releasing admission
+          block:
+            - name: Create FastAPI secret environment directory
+              ansible.builtin.file:
+                path: "{{ fastapi_secret_env_dir }}"
+                state: directory
+                owner: root
+                group: root
+                mode: "0700"
+              when: fastapi_selected_apps | selectattr('secret_env', 'defined') | list | length > 0
+
+            - name: Render FastAPI secret environment files
+              ansible.builtin.copy:
+                content: |
+                  {% for key, value in (app.secret_env | dictsort) %}
+                  {{ key }}={{ value | string | quote }}
+                  {% endfor %}
+                dest: "{{ fastapi_secret_env_dir }}/{{ app.name }}.env"
+                owner: root
+                group: root
+                mode: "0600"
+              loop: "{{ fastapi_selected_apps }}"
+              loop_control:
+                label: "{{ app.name }}"
+                loop_var: app
+              when: app.secret_env | default({}) | length > 0
+              no_log: true
+
+            - name: Release completed FastAPI secret admission
+              ansible.builtin.include_tasks: ../../tasks/legacy_mutation_guard.yml
+              vars:
+                legacy_mutation_request:
+                  operation: mutation_finish
+                  lease: "{{ legacy_fastapi_environment_lease }}"
+                  status: success
+          rescue:
+            - name: Retain incomplete FastAPI secret admission
+              ansible.builtin.include_tasks: ../../tasks/legacy_mutation_guard.yml
+              vars:
+                legacy_mutation_request:
+                  operation: mutation_finish
+                  lease: "{{ legacy_fastapi_environment_lease }}"
+                  status: unknown
+
+            - name: Refuse continuation after incomplete FastAPI secret writes
+              ansible.builtin.fail:
+                msg: 'FastAPI secret writes were incomplete; reconcile the retained host reservation before retrying.'
+
+    - name: Check FastAPI app directories
+      ansible.builtin.stat:
+        path: "{{ app.chdir }}"
+      loop: "{{ fastapi_selected_apps }}"
+      loop_control:
+        label: "{{ app.name }}"
+        loop_var: app
+      register: fastapi_chdir_stats
+
+    - name: Fail when FastAPI app directory is missing
+      ansible.builtin.assert:
+        that:
+          - item.stat.isdir | default(false)
+        fail_msg: "FastAPI app directory not found for {{ item.app.name }}: {{ item.app.chdir }}"
+      loop: "{{ fastapi_chdir_stats.results | default([]) }}"
+      loop_control:
+        label: "{{ item.app.name | default('unknown') }}"
+      when:
+        - not item.skipped | default(false)
+      no_log: "{{ item.app.no_log | default(false) | bool or item.app.secret_env | default({}) | length > 0 }}"
+
+    - name: Ensure standalone FastAPI runtime directories exist
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - "{{ fastapi_runtime_dir }}"
+        - "{{ fastapi_pid_dir }}"
+        - "{{ fastapi_log_dir }}"
+      when: >-
+        fastapi_selected_apps | length > 0
+        and (
+          fastapi_default_backend == 'standalone'
+          or (fastapi_selected_apps | selectattr('backend', 'defined') | selectattr('backend', 'equalto', 'standalone') | list | length > 0)
+        )
+
+    - name: Render standalone FastAPI runner scripts
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../../templates/fastapi-runner.sh.j2"
+        dest: "{{ fastapi_runtime_dir }}/{{ app.name }}.sh"
+        mode: "0755"
+      loop: "{{ fastapi_selected_apps }}"
+      loop_control:
+        label: "{{ app.name }}"
+        loop_var: app
+      when:
+        - app.backend | default(fastapi_default_backend) == 'standalone'
+      register: rendered_fastapi_runners
+
+    - name: Apply standalone FastAPI desired state
+      ansible.builtin.command:
+        argv:
+          - "{{ item.dest }}"
+          - >-
+            {{
+              'restart'
+              if (
+                (item.changed or fastapi_force_restart | default(false) | bool)
+                and item.app.restart_on_change | default(false) | bool
+                and item.app.state | default('started') == 'started'
+              )
+              else fastapi_standalone_state_action_map[item.app.state | default('started')]
+            }}
+      changed_when: >-
+        (
+          'restart'
+          if (
+            (item.changed or fastapi_force_restart | default(false) | bool)
+            and item.app.restart_on_change | default(false) | bool
+            and item.app.state | default('started') == 'started'
+          )
+          else fastapi_standalone_state_action_map[item.app.state | default('started')]
+        ) in ['start', 'stop', 'restart']
+      loop: "{{ rendered_fastapi_runners.results | default([]) }}"
+      loop_control:
+        label: "{{ item.app.name | default('unknown') }}"
+      register: fastapi_standalone_state_result
+      when:
+        - item.app.backend | default(fastapi_default_backend) == 'standalone'
+        - not item.skipped | default(false)
+
+    - name: Render FastAPI systemd unit files
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../../templates/fastapi-systemd.service.j2"
+        dest: "{{ fastapi_systemd_unit_dir | default('/etc/systemd/system') }}/{{ app.name }}.service"
+        owner: root
+        group: root
+        mode: "0644"
+      loop: "{{ fastapi_selected_apps }}"
+      loop_control:
+        label: "{{ app.name }}"
+        loop_var: app
+      when:
+        - app.backend | default(fastapi_default_backend) == 'systemd'
+      register: rendered_fastapi_systemd_units
+      notify: Reload FastAPI systemd
+
+    - name: Flush systemd reload before managing FastAPI services
+      ansible.builtin.meta: flush_handlers
+      when: >-
+        fastapi_selected_apps | length > 0
+        and (
+          fastapi_default_backend == 'systemd'
+          or (fastapi_selected_apps | selectattr('backend', 'defined') | selectattr('backend', 'equalto', 'systemd') | list | length > 0)
+        )
+
+    - name: Enable and set FastAPI systemd state
+      ansible.builtin.systemd:
+        name: "{{ item.app.name }}.service"
+        enabled: "{{ item.app.enabled | default(true) | bool }}"
+        state: "{{ item.app.state | default('started') }}"
+      loop: "{{ rendered_fastapi_systemd_units.results | default([]) }}"
+      loop_control:
+        label: "{{ item.app.name | default('unknown') }}"
+      when:
+        - item.app.backend | default(fastapi_default_backend) == 'systemd'
+        - not item.skipped | default(false)
+        - item.app.state | default('started') != 'status'
+
+    - name: Restart FastAPI systemd services whose unit changed when requested
+      ansible.builtin.systemd:
+        name: "{{ item.app.name }}.service"
+        state: restarted
+      loop: "{{ rendered_fastapi_systemd_units.results | default([]) }}"
+      loop_control:
+        label: "{{ item.app.name | default('unknown') }}"
+      when:
+        - item.app.backend | default(fastapi_default_backend) == 'systemd'
+        - not item.skipped | default(false)
+        - item is changed or fastapi_force_restart | default(false) | bool
+        - item.app.restart_on_change | default(false) | bool
+        - item.app.state | default('started') == 'started'
+
+    - name: Wait for FastAPI service ports
+      ansible.builtin.wait_for:
+        host: "127.0.0.1"
+        port: "{{ app.healthcheck.port }}"
+        timeout: "{{ app.healthcheck.timeout | default(30) }}"
+      loop: "{{ fastapi_selected_apps }}"
+      loop_control:
+        label: "{{ app.name }}"
+        loop_var: app
+      when:
+        - app.healthcheck is defined
+        - app.healthcheck.port is defined
+        - app.state | default('started') in ['started', 'restarted']
+
+    - name: Check FastAPI HTTP health endpoints
+      ansible.builtin.uri:
+        url: >-
+          http://127.0.0.1:{{ app.healthcheck.port }}{{ app.healthcheck.path }}
+        status_code: "{{ app.healthcheck.status_code | default(200) }}"
+        timeout: "{{ app.healthcheck.request_timeout | default(5) }}"
+      register: fastapi_health_result
+      retries: "{{ app.healthcheck.retries | default(5) }}"
+      delay: "{{ app.healthcheck.delay | default(2) }}"
+      until: fastapi_health_result.status == (app.healthcheck.status_code | default(200) | int)
+      loop: "{{ fastapi_selected_apps }}"
+      loop_control:
+        label: "{{ app.name }}"
+        loop_var: app
+      when:
+        - app.healthcheck is defined
+        - app.healthcheck.path is defined
+        - app.state | default('started') in ['started', 'restarted']
+
+    - name: Show FastAPI systemd status when requested
+      ansible.builtin.shell: |
+        systemctl --no-pager --full status {{ (item.app.name ~ '.service') | quote }} || true
+      args:
+        executable: /bin/bash
+      changed_when: false
+      loop: "{{ rendered_fastapi_systemd_units.results | default([]) }}"
+      loop_control:
+        label: "{{ item.app.name | default('unknown') }}"
+      register: fastapi_systemd_status_result
+      when:
+        - item.app.backend | default(fastapi_default_backend) == 'systemd'
+        - not item.skipped | default(false)
+        - item.app.state | default('started') == 'status'
+
+    - name: Print FastAPI systemd status
+      ansible.builtin.debug:
+        msg: "{{ item.stdout_lines }}"
+      loop: "{{ fastapi_systemd_status_result.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item.app.name | default('unknown') }}"
+      when:
+        - item.item.app.backend | default(fastapi_default_backend) == 'systemd'
+        - item.stdout_lines is defined

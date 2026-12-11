@@ -1,0 +1,54 @@
+---
+- name: Read PM2 logs
+  hosts: "{{ target_group | default('target_servers') }}"
+  gather_facts: false
+  environment:
+    GOLURK_STATE_ROOT: "{{ golurk_state_root | default('/var/lib/golurk/flow') }}"
+  serial: "{{ play_serial | default(1) }}"
+
+  tasks:
+    - name: Build PM2 app name filter
+      ansible.builtin.set_fact:
+        pm2_app_filter: "{{ (pm2_app_names | default('') | string).split(',') | map('trim') | reject('equalto', '') | list }}"
+
+    - name: Show PM2 logs without streaming
+      ansible.builtin.shell: |
+        set -Eeuo pipefail
+        {{ pm2_env_exports }}
+        pm2 logs --lines {{ pm2_log_lines | default(100) | int }} --nostream
+      args:
+        executable: /bin/bash
+      changed_when: false
+      register: pm2_logs_all_result
+      when: pm2_app_filter | length == 0
+
+    - name: Print PM2 logs
+      ansible.builtin.debug:
+        msg: "{{ pm2_logs_all_result.stdout_lines }}"
+      when:
+        - pm2_app_filter | length == 0
+        - pm2_logs_all_result is defined
+
+    - name: Show selected PM2 app logs without streaming
+      ansible.builtin.shell: |
+        set -Eeuo pipefail
+        {{ pm2_env_exports }}
+        pm2 logs {{ item | quote }} --lines {{ pm2_log_lines | default(100) | int }} --nostream
+      args:
+        executable: /bin/bash
+      changed_when: false
+      register: pm2_logs_selected_result
+      loop: "{{ pm2_app_filter }}"
+      loop_control:
+        label: "{{ item }}"
+      when: pm2_app_filter | length > 0
+
+    - name: Print selected PM2 app logs
+      ansible.builtin.debug:
+        msg: "{{ item.stdout_lines }}"
+      loop: "{{ pm2_logs_selected_result.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item | default('unknown') }}"
+      when:
+        - pm2_app_filter | length > 0
+        - pm2_logs_selected_result is defined

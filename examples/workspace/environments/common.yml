@@ -1,0 +1,4 @@
+base_dir: /opt/example
+coderoot_dir: /opt/example/apps
+venv_dir: /opt/example/venv
+env_profile_file: .golurk_env

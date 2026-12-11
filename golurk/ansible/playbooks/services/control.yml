@@ -1,0 +1,108 @@
+---
+- name: Control systemd services
+  hosts: "{{ target_group | default('target_servers') }}"
+  gather_facts: false
+  environment:
+    GOLURK_STATE_ROOT: "{{ golurk_state_root | default('/var/lib/golurk/flow') }}"
+  serial: "{{ play_serial | default(1) }}"
+  become: "{{ service_become | default(false) | bool }}"
+
+  tasks:
+    - name: Build service name filter
+      ansible.builtin.set_fact:
+        service_name_filter: "{{ (service_names | default('') | string).split(',') | map('trim') | reject('equalto', '') | list }}"
+
+    - name: Validate service action
+      ansible.builtin.assert:
+        that:
+          - service_action in ['start', 'stop', 'restart', 'reload', 'status', 'enable', 'disable', 'reset-failed']
+          - services is defined
+          - services | length > 0
+        fail_msg: "service_action must be one of start/stop/restart/reload/status/enable/disable/reset-failed, and services must be provided with -e @../configs/services.yml"
+
+    - name: Protect reserved Flow service identities
+      ansible.builtin.include_tasks: ../../tasks/legacy_service_guard.yml
+      vars:
+        legacy_service_names: "{{ services | map(attribute='name') | list }}"
+      when: service_action != 'status'
+      tags: [always]
+
+    - name: Inspect effective selected service identities before mutation
+      ansible.builtin.include_tasks: ../../tasks/legacy_service_runtime_guard.yml
+      loop: "{{ services }}"
+      loop_control:
+        loop_var: legacy_selected_service
+        label: "{{ legacy_selected_service.name }}"
+      vars:
+        legacy_effective_service_name: "{{ legacy_selected_service.name }}"
+        legacy_allow_missing_unit: false
+      when:
+        - service_name_filter | length == 0 or legacy_selected_service.name in service_name_filter
+        - service_project | default('') | length == 0 or legacy_selected_service.project | default('') == service_project
+        - service_action != 'status'
+
+    - name: Reset explicitly selected failed service start budgets
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -c
+          - |
+            from pathlib import Path
+            import subprocess
+            import sys
+            unit = sys.argv[1]
+            fields = dict(line.split('=', 1) for line in subprocess.check_output(
+                ['/usr/bin/systemctl', 'show', unit, '-p', 'MainPID,ActiveState,ControlGroup'],
+                text=True).splitlines() if '=' in line)
+            group = fields.get('ControlGroup')
+            members = Path('/sys/fs/cgroup') / (group or '').lstrip('/') / 'cgroup.procs'
+            if (fields.get('ActiveState') != 'failed' or fields.get('MainPID') != '0'
+                    or group and members.exists() and members.read_text().strip()):
+                raise RuntimeError('failed service must have no process or cgroup members')
+            subprocess.run(['/usr/bin/systemctl', 'reset-failed', unit], check=True)
+          - "{{ item.name }}.service"
+      loop: "{{ services }}"
+      loop_control:
+        label: "{{ item.name }}"
+      when:
+        - service_action == 'reset-failed'
+        - service_name_filter | length == 0 or item.name in service_name_filter
+        - service_project | default('') | length == 0 or item.project | default('') == service_project
+
+    - name: Manage service runtime state
+      ansible.builtin.systemd:
+        name: "{{ item.name }}.service"
+        state: "{{ {'start':'started','stop':'stopped','restart':'restarted','reload':'reloaded'}[service_action] }}"
+      loop: "{{ services }}"
+      loop_control:
+        label: "{{ item.name }}"
+      when:
+        - service_action in ['start', 'stop', 'restart', 'reload']
+        - service_name_filter | length == 0 or item.name in service_name_filter
+        - service_project | default('') | length == 0 or item.project | default('') == service_project
+
+    - name: Enable or disable services
+      ansible.builtin.systemd:
+        name: "{{ item.name }}.service"
+        enabled: "{{ service_action == 'enable' }}"
+      loop: "{{ services }}"
+      loop_control:
+        label: "{{ item.name }}"
+      when:
+        - service_action in ['enable', 'disable']
+        - service_name_filter | length == 0 or item.name in service_name_filter
+        - service_project | default('') | length == 0 or item.project | default('') == service_project
+
+    - name: Show service status
+      ansible.builtin.shell: |
+        systemctl --no-pager --full status {{ (item.name ~ '.service') | quote }} || true
+      args:
+        executable: /bin/bash
+      changed_when: false
+      loop: "{{ services }}"
+      loop_control:
+        label: "{{ item.name }}"
+      when:
+        - service_action == 'status'
+        - service_name_filter | length == 0 or item.name in service_name_filter
+        - service_project | default('') | length == 0 or item.project | default('') == service_project

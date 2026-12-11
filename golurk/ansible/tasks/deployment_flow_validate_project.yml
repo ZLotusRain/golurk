@@ -1,0 +1,61 @@
+---
+# Shared preflight for both legacy callers and the frozen deployment chain.
+# The caller may contain credentials in URLs/headers/commands: never print it.
+- name: Validate project shape and mutation parameters before preparation
+  block:
+    - name: Validate project identity and source selection
+      ansible.builtin.assert:
+        that:
+          - project is mapping
+          - project.name is string
+          - project.name is match('^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$')
+          - project.remote_path is string
+          - project.remote_path is match('^/[^\r\n\x00]+$')
+          - project.remote_path not in ['/', '/.', '/..']
+          - "'..' not in project.remote_path.split('/')"
+          - >-
+            ((1 if project.local_path is defined else 0) +
+             (1 if project.archive_path is defined else 0) +
+             (1 if project.git_repo_path is defined else 0) +
+             (1 if project.archive_url is defined else 0)) == 1
+          - (project.local_path | default(project.archive_path | default(project.git_repo_path | default(project.archive_url | default(''))))) is string
+          - (project.local_path | default(project.archive_path | default(project.git_repo_path | default(project.archive_url | default(''))))) | length > 0
+
+    - name: Validate project installation and archive options
+      ansible.builtin.assert:
+        that:
+          - >-
+            (project.install_policy | default(
+              (project.install_on_first_deploy_only | default(false) | bool) |
+              ternary('first_deploy', deploy_install_policy | default('always'))))
+            in ['always', 'first_deploy', 'never']
+          - (project.install_async_timeout | default(deploy_install_async_timeout | default(0)) | string) is match('^[0-9]+$')
+          - (project.install_async_poll | default(deploy_install_async_poll | default(15)) | string) is match('^[0-9]+$')
+          - >-
+            (project.install_async_timeout | default(deploy_install_async_timeout | default(0)) | int == 0)
+            or (project.install_async_poll | default(deploy_install_async_poll | default(15)) | int > 0)
+          - project.install_commands | default([]) is sequence
+          - project.install_commands | default([]) is not string
+          - project.install_commands | default([]) is not mapping
+          - project.install_commands | default([]) | select('string') | list | length == project.install_commands | default([]) | length
+          - (project.archive_format | default('zip')) in ['zip', 'tar', 'tar.gz', 'tgz']
+          - project.archive_headers | default({}) is mapping
+          - (project.clean | default(deploy_clean | default(false))) in [true, false, 0, 1, 'true', 'false', 'yes', 'no', '0', '1']
+          - (project.install_on_first_deploy_only | default(false)) in [true, false, 0, 1, 'true', 'false', 'yes', 'no', '0', '1']
+          - project.excludes | default([]) is sequence
+          - project.excludes | default([]) is not string
+          - project.excludes | default([]) is not mapping
+          - project.excludes | default([]) | select('string') | list | length == project.excludes | default([]) | length
+          - project.archive_sha256 is not defined or (project.archive_sha256 is string and project.archive_sha256 is match('^[a-f0-9]{64}$'))
+          - project.archive_root_dir is not defined or (project.archive_root_dir is string and project.archive_root_dir is match('^[A-Za-z0-9_.-]+$') and project.archive_root_dir not in ['.', '..'])
+          - project.archive_filename is not defined or (project.archive_filename is string and project.archive_filename is match('^[A-Za-z0-9][A-Za-z0-9_.-]*$'))
+          - project.archive_prefix is not defined or (project.archive_prefix is string and not project.archive_prefix.startswith('/') and '..' not in project.archive_prefix.split('/') and project.archive_prefix is match('^[A-Za-z0-9_./-]*$'))
+          - project.install_chdir is not defined or (project.install_chdir is string and project.install_chdir.startswith('/'))
+          - project.install_marker_path is not defined or (project.install_marker_path is string and project.install_marker_path.startswith('/'))
+      no_log: true
+  no_log: true
+  rescue:
+    - name: Reject invalid project without exposing its configuration
+      ansible.builtin.fail:
+        msg: 'Project preflight failed: invalid identity, source, destination, install policy, timeout, or archive options. No project mutation was started.'
+      no_log: false

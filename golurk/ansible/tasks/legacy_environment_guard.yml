@@ -1,0 +1,30 @@
+---
+- name: Verify environment ownership before any directory or file mutation
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/python3
+      - -c
+      - |
+        {% if deployment_runtime_root is defined %}
+        import sys
+        sys.path.insert(0, {{ deployment_runtime_root | to_json }})
+        from golurk_flow.legacy_guard import main
+        raise SystemExit(main())
+        {% else %}
+        import types
+        _resource_api = types.ModuleType('golurk_resources')
+        exec({{ lookup('file', golurk_root ~ '/scripts/golurk_flow/resources.py') | to_json }}, _resource_api.__dict__)
+        exec({{ lookup('file', golurk_root ~ '/scripts/golurk_flow/legacy_guard.py') | to_json }})
+        {% endif %}
+    stdin: >-
+      {{ {'target': selected_env_file, 'state': selected_env_state,
+          'values': selected_environment | default({}, true), 'node': inventory_hostname,
+          'flow_stage': golurk_flow_stage_proof | default(none)} | to_json }}
+  changed_when: false
+  register: legacy_environment_guard_result
+  check_mode: false
+  environment:
+    GOLURK_STATE_ROOT: "{{ golurk_state_root | default('/var/lib/golurk/flow') }}"
+  no_log: true
+  timeout: 30
+  tags: [always]

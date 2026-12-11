@@ -1,0 +1,13 @@
+---
+- name: Reserve Flow unit names for the protected deployment executor
+  ansible.builtin.assert:
+    that:
+      - item is string
+      - item is match('^[A-Za-z0-9_.@-]+$')
+      - item is not match('^golurk-flow-')
+      - item is not match('^golurk-managed-')
+    fail_msg: 'Flow units require deployment_flow_cli.py plan/execute; managed dispatcher units await a frozen service execution contract; generic service mutation is refused.'
+  loop: "{{ legacy_service_names }}"
+  loop_control:
+    label: "{{ item | default('invalid') }}"
+  tags: [always]

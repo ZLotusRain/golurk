@@ -1,0 +1,21 @@
+---
+- name: Deploy projects
+  hosts: "{{ target_group | default('target_servers') }}"
+  gather_facts: false
+  environment:
+    GOLURK_STATE_ROOT: "{{ golurk_state_root | default('/var/lib/golurk/flow') }}"
+  serial: "{{ play_serial | default(1) }}"
+
+  vars_files:
+    - "{{ projects_config_file | default(golurk_config_root ~ '/projects.yml') }}"
+
+  vars:
+    deploy_tasks_dir: "{{ playbook_dir }}/../tasks"
+
+  tasks:
+    - name: Deploy selected projects
+      ansible.builtin.include_tasks:
+        file: "{{ deploy_tasks_dir }}/deploy_selected_projects.yml"
+        apply:
+          tags: [deploy]
+      tags: [always]
