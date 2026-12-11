@@ -1,0 +1,8 @@
+include README.md README.zh-CN.md CONTRIBUTING.md CONTRIBUTING.zh-CN.md SECURITY.md SECURITY.zh-CN.md AGENTS.md
+recursive-include docs *.md
+recursive-include examples *.yml *.yaml
+recursive-include assets *.png *.txt
+prune examples/workspace/.local
+prune build
+prune dist
+global-exclude __pycache__ *.py[cod] *.log *.local.yml *.local.yaml *.secrets.yml *.secrets.yaml
